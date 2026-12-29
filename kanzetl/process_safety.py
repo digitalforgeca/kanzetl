@@ -628,13 +628,14 @@ def run_bounded_subprocess(
     env: Optional[Dict[str, str]] = None,
     cwd: Optional[str] = None,
     label: Optional[str] = None,
+    stdin_bytes: Optional[bytes] = None,
 ) -> BoundedResult:
-    """Run a child in its own PGID with stdin=DEVNULL, hard byte cap, hard deadline, and killpg cleanup."""
+    """Run a child in its own PGID with optional stdin bytes, hard byte cap, hard deadline, and killpg cleanup."""
     t0 = time.monotonic()
     deadline = t0 + max(0.2, float(timeout))
     proc = subprocess.Popen(
         cmd,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -651,23 +652,44 @@ def run_bounded_subprocess(
     timed_out = False
     truncated = False
 
+    stdin_fd: Optional[int] = None
+    stdin_view = memoryview(stdin_bytes) if stdin_bytes is not None else None
+    stdin_off = 0
+
     try:
         assert proc.stdout is not None and proc.stderr is not None
+        if stdin_view is not None and proc.stdin is not None:
+            if len(stdin_view) == 0:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            else:
+                stdin_fd = proc.stdin.fileno()
+                os.set_blocking(stdin_fd, False)
+
         open_fds: Dict[int, tuple[bytearray, int]] = {
             proc.stdout.fileno(): (out_buf, max_output_bytes),
             proc.stderr.fileno(): (err_buf, min(max_output_bytes, 65536)),
         }
-        while open_fds:
+        while open_fds or stdin_fd is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
+            wlist = [stdin_fd] if stdin_fd is not None else []
             try:
-                ready, _, _ = select.select(list(open_fds.keys()), [], [], min(remaining, 0.5))
+                ready_r, ready_w, _ = select.select(list(open_fds.keys()), wlist, [], min(remaining, 0.5))
             except InterruptedError:
                 continue
-            if not ready:
+            if not ready_r and not ready_w:
                 if proc.poll() is not None:
+                    if stdin_fd is not None and proc.stdin is not None:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                        stdin_fd = None
                     for fd in list(open_fds.keys()):
                         try:
                             r2, _, _ = select.select([fd], [], [], 0)
@@ -676,7 +698,24 @@ def run_bounded_subprocess(
                         except OSError:
                             del open_fds[fd]
                 continue
-            for fd in ready:
+            if stdin_fd is not None and stdin_fd in ready_w and stdin_view is not None:
+                try:
+                    written = os.write(stdin_fd, stdin_view[stdin_off : stdin_off + 8192])
+                    stdin_off += written
+                    if stdin_off >= len(stdin_view):
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                        stdin_fd = None
+                except (BlockingIOError, InterruptedError):
+                    pass
+                except OSError:
+                    if proc.stdin is not None:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+                    stdin_fd = None
+            for fd in ready_r:
                 buf, cap = open_fds[fd]
                 try:
                     chunk = os.read(fd, 8192)
@@ -702,6 +741,11 @@ def run_bounded_subprocess(
             except subprocess.TimeoutExpired:
                 timed_out = True
     finally:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         if proc.stdout is not None:
             try:
                 proc.stdout.close()

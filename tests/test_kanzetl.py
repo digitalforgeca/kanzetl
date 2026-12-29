@@ -59,7 +59,7 @@ class TestConfigAndVault(unittest.TestCase):
                 "gcp=" + "AIza" + "B" * 35,
                 "url=postgres://admin:SuperSecretPass99@db.internal:5432/app",
                 "mapping=STRIPE_SECRET_KEY=services/plutus/stripe-secret-key",
-                "real_env=TALOS_API_KEY=live_real_secret_token_987654321",
+                "real_env=MYAPP_API_KEY=live_real_secret_token_987654321",
                 "safe_uuid=1f523bf6-0bc9-4afb-82e6-070996018ea3",
             ]
         )
@@ -903,7 +903,8 @@ class TestIndexQueryRunnerAndInstallers(unittest.TestCase):
             with open(os.path.join(cdir, "CLAUDE.md"), "r", encoding="utf-8") as f:
                 md = f.read()
             self.assertIn("Keep me intact.", md)
-            self.assertIn("NEVER run", md)
+            self.assertIn("zero secrets are stored in Kanzetl", md)
+            self.assertNotIn("vault lookup", md)
             self.assertIn("--harness", md)
             self.assertEqual(md.count(installers.START_MARKER), 1)
 
@@ -948,7 +949,7 @@ class TestIndexQueryRunnerAndInstallers(unittest.TestCase):
             timeout=10,
             check=True,
         )
-        self.assertIn("kanzetl 1.3.0", r_ver.stdout)
+        self.assertIn("kanzetl 1.4.0", r_ver.stdout)
 
         with tempfile.TemporaryDirectory() as td:
             cpath = os.path.join(td, "config.json")

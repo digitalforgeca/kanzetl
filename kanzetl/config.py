@@ -25,6 +25,13 @@ TRUST_ROOT_KEYS = frozenset(
         "archive.pointer_file",
         "vault_path",
         "state_dir",
+        "secrets.backend",
+        "secrets.allow_lookup",
+        "secrets.bitwarden.folder",
+        "secrets.keychain.service",
+        "secrets.command.store",
+        "secrets.command.list",
+        "secrets.command.lookup",
         "harnesses.agy.base_dir",
         "harnesses.claude.base_dir",
         "harnesses.codex.base_dir",
@@ -41,6 +48,22 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "state_dir": "~/.config/kanzetl/state",
     "vault_path": "~/.config/kanzetl/vault/secrets_vault.json",
+    "secrets": {
+        "backend": "none",
+        "allow_lookup": False,
+        "bitwarden": {
+            "folder": "Kanzetl",
+        },
+        "keychain": {
+            "service": "kanzetl.secrets",
+        },
+        "command": {
+            "store": [],
+            "list": [],
+            "lookup": [],
+            "timeout_seconds": 30,
+        },
+    },
     "schedule": {
         "run_interval_hours": 24,
         "failure_backoff_minutes": 60,
@@ -212,6 +235,11 @@ def validate_config_security(cfg: Dict[str, Any], require_remote: bool = False) 
             hreal = _validate_safe_path_str(f"harnesses.{hname}.base_dir", hcfg["base_dir"])
             if hreal in forbidden_roots or _is_within_or_equal(hreal, ssh_real):
                 raise ValueError(f"harnesses.{hname}.base_dir cannot point to sensitive root: {hreal}")
+
+    # Validate pluggable secret backend settings
+    from .secret_backends import validate_secret_backend_config
+
+    validate_secret_backend_config(cfg)
 
 
 def validate_config_floors(cfg: Dict[str, Any]) -> None:

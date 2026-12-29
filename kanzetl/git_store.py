@@ -1041,12 +1041,19 @@ def write_pointer_file(
     vault_path: str,
     sessions: Dict[str, Dict[str, Any]],
     stats: Dict[str, Any],
+    secret_backend: str = "none",
 ) -> None:
     pointer_path = os.path.expanduser(pointer_path)
     humans = sum(1 for r in sessions.values() if r.get("category") == "human")
     sub_digests = sum(1 for r in sessions.values() if r.get("category") == "subagent_resources")
     tot_orig = int(stats.get("totalReclaimedBytes", 0))
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    if secret_backend == "local_file":
+        sec_line = f"- **Optional Local Secret Vault (`chmod 600`, never pushed)**: `{_md_inline(os.path.expanduser(vault_path), 260)}`"
+    elif secret_backend == "none":
+        sec_line = "- **Secret Handling**: Redact-only (`backend=none`; zero secrets stored in Kanzetl)"
+    else:
+        sec_line = f"- **Secret Handling**: Pluggable backend `{_md_inline(secret_backend, 64)}` (redacted in Git)"
     content = f"""# kanzetl Cold-Storage Pointer
 
 Archived high-signal AI coding history (human dialogues, Markdown artifacts, and important subagent deliverables) is stored in private GitHub cold storage and indexed locally by **`kanzetl`**.
@@ -1054,14 +1061,13 @@ Archived high-signal AI coding history (human dialogues, Markdown artifacts, and
 - **Private GitHub Repo**: https://github.com/{_md_inline(github_repo, 140)}
 - **Local Clone**: `{_md_inline(os.path.expanduser(repo_dir), 260)}`
 - **Index**: `{_md_inline(os.path.join(os.path.expanduser(repo_dir), 'INDEX.md'), 260)}` & `index.json`
-- **Separated Secret Vault (`chmod 600`, never pushed)**: `{_md_inline(os.path.expanduser(vault_path), 260)}`
+{sec_line}
 - **Last Sync**: `{now_iso}`
 - **Indexed**: {humans} human sessions, {sub_digests} subagent deliverable digests ({fmt_bytes(tot_orig)} local space reclaimed)
 
 ## Commands
 ```bash
 kanzetl query "<topic>" [--project <repo>] [--artifacts-only] [--sync]
-kanzetl vault lookup <LABEL#hash8>
 kanzetl status
 kanzetl config show
 ```

@@ -49,7 +49,13 @@ from .pressure import (
 from .process_safety import ExclusiveLock, atomic_write_text, ensure_private_dir
 from .query import format_query_results, query_archive
 from .runner import run_sync
-from .vault import SecretVault, scrub_text
+from .secret_backends import (
+    LocalFileSecretBackend,
+    create_secret_backend,
+    export_local_vault_to_bitwarden_json,
+    normalize_backend_name,
+)
+from .vault import scrub_text
 
 
 def _default_bin_path() -> str:
@@ -163,15 +169,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         print("Last Sync   : never")
 
-    if os.path.isfile(vault_path):
-        try:
-            v = SecretVault(vault_path, forbidden_repo_dir=repo_dir)
-            mode = oct(os.stat(vault_path).st_mode & 0o777)
-            print(f"Secret Vault: {vault_path} ({len(v.entries)} secrets, mode {mode})")
-        except Exception as exc:
-            print(f"Secret Vault: ERROR ({exc})")
-    else:
-        print(f"Secret Vault: {vault_path} (not created yet)")
+    try:
+        sec_backend = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
+        print(f"Secrets     : {sec_backend.health_summary()}")
+    except Exception as exc:
+        print(f"Secrets     : ERROR ({exc})")
 
     sessions, stats = load_index(repo_dir)
     humans = sum(1 for r in sessions.values() if r.get("category") == "human")
@@ -242,7 +244,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         except (KeyError, ValueError) as exc:
             print(f"Config error: {exc}", file=sys.stderr)
             return 2
-        if args.key.startswith(("archive.", "vault_path")):
+        if args.key.startswith(("archive.", "vault_path", "secrets.")):
             _refresh_installed_agy_rule_if_present(cfg)
         print(f"Updated {args.key} = {val!r} in {cfg_path}")
         return 0
@@ -289,18 +291,45 @@ def cmd_config(args: argparse.Namespace) -> int:
 def cmd_vault(args: argparse.Namespace) -> int:
     cfg, _ = load_config(args.config)
     repo_dir = os.path.expanduser(cfg["archive"]["local_repo"])
-    vault = SecretVault(cfg["vault_path"], forbidden_repo_dir=repo_dir)
+    bname = normalize_backend_name(cfg)
+
+    if args.vault_cmd == "status":
+        backend = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
+        print(backend.health_summary())
+        return 0
+
+    if args.vault_cmd == "export-bitwarden":
+        src = args.source or cfg["vault_path"]
+        cnt, dest = export_local_vault_to_bitwarden_json(src, args.dest, folder_name=args.folder)
+        print(
+            f"Exported {cnt} secret(s) to Bitwarden JSON: {dest} (chmod 600). "
+            f"Import via Bitwarden -> Tools -> Import Data -> Bitwarden (json), then delete {dest}."
+        )
+        return 0
+
+    backend = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
 
     if args.vault_cmd == "list":
-        print(f"Vault: {vault.vault_path} ({len(vault.entries)} secrets)")
-        for ref, entry in sorted(vault.entries.items()):
-            occs = entry.get("occurrences") or []
-            # Defensively scrub title so legacy vault entries can never leak secrets on stdout
-            sample_title = scrub_text(str(occs[0].get("title", "")))[:45] if occs else ""
-            print(f"  {ref:34s} ({len(occs)} occ)  {sample_title}")
+        if not backend.stores_secrets:
+            print("Secrets: backend=none (redact-only; zero secrets stored in kanzetl).")
+            return 0
+        refs = backend.list_refs()
+        print(f"Secrets ({backend.health_summary()}): {len(refs)} ref(s)")
+        for item in refs:
+            ref = str(item.get("ref") or "")
+            occs = int(item.get("occurrences", 1))
+            sample_title = scrub_text(str(item.get("sample_title") or ""))[:45]
+            print(f"  {ref:34s} ({occs} occ)  {sample_title}")
         return 0
 
     if args.vault_cmd == "lookup":
+        if not backend.supports_lookup:
+            print(
+                f"Secret lookup is disabled for backend={bname!r} "
+                f"(redact-only or write-only; retrieve credentials directly from your password manager).",
+                file=sys.stderr,
+            )
+            return 2
         if not sys.stdout.isatty() and not getattr(args, "reveal", False):
             print(
                 "Refusing to reveal plaintext secret to non-TTY stdout without --reveal "
@@ -308,7 +337,11 @@ def cmd_vault(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        matches = vault.lookup(args.ref)
+        try:
+            matches = backend.lookup(args.ref)
+        except (ValueError, RuntimeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         if not matches:
             print(
                 f"No secret found matching exact ref/hash8 {args.ref!r} "
@@ -331,9 +364,18 @@ def cmd_vault(args: argparse.Namespace) -> int:
         return 0
 
     if args.vault_cmd == "migrate":
-        added = vault.merge_from_file(args.source)
-        vault.save(force=added > 0)
-        print(f"Imported {added} secret(s) from {args.source} -> {vault.vault_path} (total={len(vault.entries)}, chmod 600)")
+        if not isinstance(backend, LocalFileSecretBackend):
+            print(
+                f"`kanzetl vault migrate` requires secrets.backend='local_file' (current: {bname!r}).",
+                file=sys.stderr,
+            )
+            return 2
+        added = backend.merge_from_file(args.source)
+        backend.save(force=added > 0)
+        print(
+            f"Imported {added} secret(s) from {args.source} -> {backend.vault_path} "
+            f"(total={len(backend.entries)}, chmod 600)"
+        )
         return 0
 
     return 1
@@ -366,7 +408,8 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
     validate_config_security(cfg, require_remote=bool(args.push or not args.no_pull))
     repo_dir = os.path.expanduser(cfg["archive"]["local_repo"])
     github_repo = cfg["archive"]["github_repo"]
-    vault_path = os.path.expanduser(cfg["vault_path"])
+    bname = normalize_backend_name(cfg)
+    vault_path = os.path.expanduser(cfg["vault_path"]) if bname == "local_file" else None
     state_dir = os.path.expanduser(cfg.get("state_dir", "~/.config/kanzetl/state"))
     lock = ExclusiveLock(os.path.join(state_dir, "kanzetl.lock"))
     if not lock.try_acquire():
@@ -376,7 +419,15 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
         ensure_repo_ready(repo_dir, github_repo, pull=not args.no_pull, require_clean=False)
         sessions, stats, pruned = enrich_and_prune_index(repo_dir, cfg, prune_noise=args.prune_noise)
         rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir)
-        write_pointer_file(cfg["archive"]["pointer_file"], repo_dir, github_repo, cfg["vault_path"], sessions, stats)
+        write_pointer_file(
+            cfg["archive"]["pointer_file"],
+            repo_dir,
+            github_repo,
+            cfg["vault_path"],
+            sessions,
+            stats,
+            secret_backend=bname,
+        )
         print(f"Rebuilt index: {len(sessions)} entries ({len(pruned)} noise entries pruned).")
         if args.push:
             msg = (
@@ -398,6 +449,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         set_by_dotpath(cfg, "archive.github_repo", args.repo)
         if args.local_repo:
             set_by_dotpath(cfg, "archive.local_repo", args.local_repo)
+        if getattr(args, "secrets_backend", None):
+            set_by_dotpath(cfg, "secrets.backend", args.secrets_backend)
         for pat in args.protect or []:
             add_unique(cfg["protection"]["protected_title_patterns"], pat)
         validate_config_security(cfg, require_remote=True)
@@ -405,13 +458,15 @@ def cmd_init(args: argparse.Namespace) -> int:
         print(f"Init error: {exc}", file=sys.stderr)
         return 2
 
-    ensure_private_dir(os.path.dirname(os.path.expanduser(cfg["vault_path"])), mode=0o700)
+    bname = normalize_backend_name(cfg)
+    if bname == "local_file":
+        ensure_private_dir(os.path.dirname(os.path.expanduser(cfg["vault_path"])), mode=0o700)
     ensure_private_dir(os.path.expanduser(cfg["state_dir"]), mode=0o700)
     save_config(cfg, cfg_path)
     print(f"Initialized kanzetl config: {cfg_path}")
     print(f"  Private archive repo : {cfg['archive']['github_repo']}")
     print(f"  Local archive clone  : {os.path.expanduser(cfg['archive']['local_repo'])}")
-    print(f"  Local secret vault   : {os.path.expanduser(cfg['vault_path'])} (0600)")
+    print(f"  Secrets backend      : {bname} ({'redact-only; zero local secret storage' if bname == 'none' else 'opt-in secret backend'})")
 
     install_target = args.install
     if install_target:
@@ -501,6 +556,11 @@ def build_parser() -> argparse.ArgumentParser:
     pinit = sub.add_parser("init", parents=[common], help="Initialize ~/.config/kanzetl/config.json for a private GitHub archive repo")
     pinit.add_argument("--repo", required=True, help="Private GitHub repo in owner/repo format (e.g. alice/agent-archive)")
     pinit.add_argument("--local-repo", help="Optional local clone directory (default: ~/.local/share/kanzetl/archive-repo)")
+    pinit.add_argument(
+        "--secrets-backend",
+        default=None,
+        help="Optional secret backend: none (default redact-only), bitwarden, keychain, local_file, command, or plugin:<name>",
+    )
     pinit.add_argument("--protect", action="append", help="Protected title pattern to never cull (repeatable)")
     pinit.add_argument("--install", choices=[*ALL_ADAPTERS.keys(), "all", "auto"], help="Optionally install hooks/rules (auto installs detected harnesses)")
     pinit.add_argument("--agy-plugins-dir", help=argparse.SUPPRESS)
@@ -545,15 +605,20 @@ def build_parser() -> argparse.ArgumentParser:
     pc_h.add_argument("action", choices=["enable", "disable"])
     pc_h.add_argument("name", choices=list(ALL_ADAPTERS.keys()))
 
-    pv = sub.add_parser("vault", parents=[common], help="Inspect or look up separated local chmod-600 secrets")
+    pv = sub.add_parser("vault", parents=[common], help="Manage optional pluggable secret backend (default: none / redact-only)")
     pv_sub = pv.add_subparsers(dest="vault_cmd", required=True)
+    pv_sub.add_parser("status", parents=[common], help="Show active secret backend status")
     pv_sub.add_parser("list", parents=[common], help="List secret ref IDs and counts (never prints raw values)")
-    pv_lu = pv_sub.add_parser("lookup", parents=[common], help="Look up original secret value by exact ref ID (e.g. GOOGLE_API_KEY#a1b2c3d4)")
+    pv_lu = pv_sub.add_parser("lookup", parents=[common], help="Look up original secret value by exact ref ID (requires secrets.allow_lookup=true)")
     pv_lu.add_argument("ref")
     pv_lu.add_argument("--reveal", action="store_true", help="Required when outputting plaintext secrets to non-TTY stdout")
     pv_lu.add_argument("--with-context", action="store_true", help="Include scrubbed context snippets in lookup output")
-    pv_mig = pv_sub.add_parser("migrate", parents=[common], help="Merge entries from a legacy vault JSON file")
+    pv_mig = pv_sub.add_parser("migrate", parents=[common], help="Merge entries from a legacy vault JSON file into local_file backend")
     pv_mig.add_argument("source")
+    pv_exp = pv_sub.add_parser("export-bitwarden", parents=[common], help="Export a local vault JSON file to a chmod-600 Bitwarden JSON import file")
+    pv_exp.add_argument("dest", help="Output path for chmod-600 Bitwarden JSON import file")
+    pv_exp.add_argument("--source", help="Source local vault path (defaults to configured vault_path)")
+    pv_exp.add_argument("--folder", default="Kanzetl Imported", help="Bitwarden folder name for imported items")
 
     pr = sub.add_parser("rebuild-index", parents=[common], help="Enrich existing cold-storage index with projects/artifacts/auto-titles")
     pr.add_argument("--prune-noise", action="store_true", help="Remove leaked eval/blank harness entries from sessions/")

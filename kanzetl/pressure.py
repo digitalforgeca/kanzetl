@@ -283,7 +283,7 @@ def sample_disk_volumes(cfg: Dict[str, Any]) -> Dict[str, Any]:
             pass
 
     arch = cfg.get("archive") or {}
-    repo_vol = stat_volume(arch.get("local_repo", "~/.gemini/antigravity-cli/archive-repo"))
+    repo_vol = stat_volume(arch.get("local_repo", "~/.local/share/kanzetl/archive-repo"))
     vault_vol = stat_volume(cfg.get("vault_path", "~/.config/kanzetl/vault/secrets_vault.json"))
     state_vol = stat_volume(cfg.get("state_dir", "~/.config/kanzetl/state"))
 
@@ -291,7 +291,8 @@ def sample_disk_volumes(cfg: Dict[str, Any]) -> Dict[str, Any]:
     harness_low = (worst_harness["avail_gb"] < low_gb) or (worst_harness["free_pct"] < low_pct)
     harness_critical = (worst_harness["avail_mb"] < min_git_mb) or (worst_harness["avail_inodes"] < min_inodes)
     repo_critical = (repo_vol["avail_mb"] < min_git_mb) or (repo_vol["avail_inodes"] < min_inodes)
-    vault_critical = vault_vol["avail_mb"] < min_vault_mb
+    sec_backend = str((cfg.get("secrets") or {}).get("backend") or "none").strip()
+    vault_critical = (vault_vol["avail_mb"] < min_vault_mb) if sec_backend == "local_file" else False
 
     if harness_critical or repo_critical:
         state = "critical"

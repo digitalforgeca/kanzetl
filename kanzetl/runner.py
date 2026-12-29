@@ -48,7 +48,8 @@ from .process_safety import (
     ensure_private_dir,
     set_subprocess_telemetry_hook,
 )
-from .vault import SecretVault, scrub_text
+from .secret_backends import create_secret_backend
+from .vault import scrub_text
 
 handle_hook = handle_hook_fast
 __all__ = ["ExclusiveLock", "should_trigger_hook", "handle_hook", "run_sync"]
@@ -530,7 +531,8 @@ def _run_sync_locked(
         )
         return 0
 
-    vault = SecretVault(vault_path, forbidden_repo_dir=repo_dir)
+    vault = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
+    effective_vault_path = vault_path if vault.name == "local_file" else None
     total_archived_humans = 0
     total_culled = 0
     total_freed = 0
@@ -863,8 +865,10 @@ def _run_sync_locked(
                 did_repo_work = True
 
     vault.save()
-    if vault.new_count:
-        print(f"[vault] Saved {vault.new_count} new secret(s) to {vault.vault_path} (chmod 600)")
+    if vault.stores_secrets and vault.new_count:
+        print(f"[secrets:{vault.name}] Stored {vault.new_count} new secret(s)")
+    elif not vault.stores_secrets and vault.redacted_count:
+        print(f"[secrets:none] Redacted {vault.redacted_count} credential pattern(s) (redact-only; zero secrets stored)")
 
     # Skip redundant trailing stats-only git commit/push during low-disk mode (saves disk + git I/O)
     if did_repo_work and not low_disk:
@@ -878,14 +882,18 @@ def _run_sync_locked(
                 low_priority=background,
                 deadline=deadline,
                 github_repo=github_repo,
-                vault_path=vault_path,
+                vault_path=effective_vault_path,
             )
             clear_repo_tx(state_dir)
-            write_pointer_file(pointer_path, repo_dir, github_repo, vault_path, sessions, stats)
+            write_pointer_file(
+                pointer_path, repo_dir, github_repo, vault_path, sessions, stats, secret_backend=vault.name
+            )
     else:
         write_index_summary(state_dir, sessions, stats)
         if did_repo_work:
-            write_pointer_file(pointer_path, repo_dir, github_repo, vault_path, sessions, stats)
+            write_pointer_file(
+                pointer_path, repo_dir, github_repo, vault_path, sessions, stats, secret_backend=vault.name
+            )
 
     disk_end = sample_disk_volumes(cfg)
     self_end = sample_self_usage()

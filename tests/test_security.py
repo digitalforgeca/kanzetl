@@ -106,6 +106,8 @@ class TestScrubberAndVaultSecurity(unittest.TestCase):
             cpath = os.path.join(td, "config.json")
             cfg, _ = config.load_config(cpath)
             cfg["vault_path"] = vpath
+            cfg["secrets"]["backend"] = "local_file"
+            cfg["secrets"]["allow_lookup"] = True
             cfg["archive"]["local_repo"] = os.path.join(td, "archive-repo")
             cfg["state_dir"] = os.path.join(td, "state")
             config.save_config(cfg, cpath)
@@ -172,6 +174,105 @@ class TestScrubberAndVaultSecurity(unittest.TestCase):
             os.makedirs(os.path.join(git_dir, ".git"))
             with self.assertRaises(RuntimeError):
                 vault.SecretVault(os.path.join(git_dir, "sub", "secrets.json"))
+
+    def test_pluggable_secret_backends_default_none_command_plugin_and_bitwarden_export(self) -> None:
+        from kanzetl import secret_backends
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Default backend is `none` (redact-only): creates zero vault files and disables lookup
+            cpath = os.path.join(td, "config.json")
+            vpath = os.path.join(td, "vault", "secrets.json")
+            cfg, _ = config.load_config(cpath)
+            cfg["vault_path"] = vpath
+            cfg["archive"]["local_repo"] = os.path.join(td, "repo")
+            config.save_config(cfg, cpath)
+
+            s_tok = "ghp_" + "C" * 36
+            cleaned, cap = vault.scrub_text_and_capture(f"token={s_tok}", {"title": "Session 1"})
+            self.assertNotIn(s_tok, cleaned)
+
+            null_be = secret_backends.create_secret_backend(cfg)
+            self.assertEqual(null_be.name, "none")
+            self.assertFalse(null_be.stores_secrets)
+            self.assertFalse(null_be.supports_lookup)
+            self.assertEqual(null_be.record(cap), 0)
+            self.assertEqual(null_be.redacted_count, 1)
+            null_be.save()
+            self.assertFalse(os.path.exists(vpath))
+
+            r_lu = subprocess.run(
+                [sys.executable, CLI_BIN, "--config", cpath, "vault", "lookup", cap[0]["ref"], "--reveal"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_lu.returncode, 2)
+            self.assertIn("disabled", r_lu.stderr)
+
+            # 2. Trust-root guard blocks pivoting secrets.backend without --allow-trust-root
+            r_blk = subprocess.run(
+                [sys.executable, CLI_BIN, "--config", cpath, "config", "set", "secrets.backend", "local_file"],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_blk.returncode, 2)
+            self.assertIn("--allow-trust-root", r_blk.stderr)
+
+            # 3. External `command` plugin backend (write-only by default, JSON strictly over stdin)
+            plugin_dir = os.path.join(td, "plugins")
+            os.makedirs(plugin_dir, mode=0o700)
+            os.chmod(plugin_dir, 0o700)
+            sink_file = os.path.join(td, "plugin_received.json")
+            plugin_script = os.path.join(plugin_dir, "mock_secret_plugin.py")
+            with open(plugin_script, "w", encoding="utf-8") as f:
+                f.write(
+                    f"#!{sys.executable}\n"
+                    "import json, sys\n"
+                    "req = json.loads(sys.stdin.read())\n"
+                    "if req.get('action') == 'store_batch':\n"
+                    f"    with open({sink_file!r}, 'w') as out:\n"
+                    "        json.dump(req, out)\n"
+                    "    print(json.dumps({'stored': len(req.get('entries', []))}))\n"
+                    "elif req.get('action') == 'list':\n"
+                    "    print(json.dumps({'refs': [{'ref': 'GITHUB_PAT#12345678', 'label': 'GITHUB_PAT', 'occurrences': 1, 'sample_title': 'Demo'}]}))\n"
+                )
+            os.chmod(plugin_script, 0o700)
+
+            cfg["secrets"]["backend"] = "command"
+            cfg["secrets"]["command"]["store"] = [plugin_script]
+            cfg["secrets"]["command"]["list"] = [plugin_script]
+            cmd_be = secret_backends.create_secret_backend(cfg)
+            self.assertEqual(cmd_be.name, "command")
+            self.assertTrue(cmd_be.stores_secrets)
+            self.assertFalse(cmd_be.supports_lookup)
+            self.assertEqual(cmd_be.record(cap), 1)
+            cmd_be.save()
+            self.assertEqual(cmd_be.new_count, 1)
+            with open(sink_file, "r", encoding="utf-8") as f:
+                rec = json.load(f)
+            self.assertEqual(rec["protocol"], "kanzetl-secrets/v1")
+            self.assertEqual(rec["entries"][0]["value"], s_tok)
+            self.assertEqual(len(cmd_be.list_refs()), 1)
+            with self.assertRaises(RuntimeError):
+                cmd_be.lookup(cap[0]["ref"])
+
+            # World-writable plugin executable MUST be rejected!
+            os.chmod(plugin_script, 0o777)
+            cmd_be2 = secret_backends.create_secret_backend(cfg)
+            cmd_be2.record(cap)
+            with self.assertRaises(RuntimeError):
+                cmd_be2.save()
+
+            # 4. Bitwarden JSON export produces valid 0600 Bitwarden import schema
+            v = vault.SecretVault(vpath)
+            v.record(cap)
+            v.save()
+            bw_dest = os.path.join(td, "bw_export", "bitwarden.json")
+            cnt, written = secret_backends.export_local_vault_to_bitwarden_json(vpath, bw_dest)
+            self.assertEqual(cnt, 1)
+            self.assertEqual(os.stat(written).st_mode & 0o777, 0o600)
+            with open(written, "r", encoding="utf-8") as f:
+                bw_doc = json.load(f)
+            self.assertEqual(len(bw_doc["items"]), 1)
+            self.assertEqual(bw_doc["items"][0]["fields"][0]["value"], s_tok)
+            self.assertEqual(bw_doc["items"][0]["fields"][0]["type"], 1)
 
 
 class TestTrustBoundariesAndInjection(unittest.TestCase):

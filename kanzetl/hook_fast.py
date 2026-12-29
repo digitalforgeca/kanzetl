@@ -331,7 +331,7 @@ def _probe_disk_fast(cfg: Dict[str, Any]) -> Dict[str, Any]:
         return {"state": "ok"}
 
     worst = min(harness_stats, key=lambda x: x["avail_bytes"])
-    repo_st = _stat_one((cfg.get("archive") or {}).get("local_repo", "~/.gemini/antigravity-cli/archive-repo")) or worst
+    repo_st = _stat_one((cfg.get("archive") or {}).get("local_repo", "~/.local/share/kanzetl/archive-repo")) or worst
 
     harness_low = (worst["avail_gb"] < low_gb) or (worst["free_pct"] < low_pct)
     harness_crit = (worst["avail_mb"] < min_git_mb) or (worst["avail_inodes"] < min_inodes)
