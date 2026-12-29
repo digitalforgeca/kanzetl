@@ -310,9 +310,23 @@ def recover_interrupted_tx(state_dir: str, repo_dir: str) -> bool:
         r_rst = git_run(repo_abs, ["reset", "--hard", pre_head], timeout=60)
         if r_rst.returncode != 0:
             raise RuntimeError(f"Transaction recovery git reset failed: {r_rst.stderr.strip()}")
+    else:
+        # Unborn HEAD (empty initial repo): clear any partially staged entries from .git/index
+        git_run(repo_abs, ["rm", "-rf", "--cached", "--ignore-unmatch", "."], timeout=60)
     git_run(
         repo_abs,
-        ["clean", "-fd", "--", "sessions", "subagent_resources", "index.json", "INDEX.md", "README.md", STAGE_DIR_NAME],
+        [
+            "clean",
+            "-fd",
+            "--",
+            "sessions",
+            "subagent_resources",
+            "index.json",
+            "INDEX.md",
+            "README.md",
+            ".gitignore",
+            STAGE_DIR_NAME,
+        ],
         timeout=60,
     )
     clear_repo_tx(state_dir)
@@ -323,8 +337,15 @@ def has_unpushed_commits(repo_dir: str) -> int:
     repo_dir = os.path.abspath(os.path.expanduser(repo_dir))
     if not os.path.isdir(os.path.join(repo_dir, ".git")):
         return 0
+    has_head = git_run(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=15)
+    if has_head.returncode != 0:
+        return 0
     has_ref = git_run(repo_dir, ["rev-parse", "--verify", "refs/remotes/origin/main"], timeout=15)
     if has_ref.returncode != 0:
+        # Brand-new repo where initial commit succeeded locally before remote main existed
+        res0 = git_run(repo_dir, ["rev-list", "--count", "HEAD"], timeout=15)
+        if res0.returncode == 0 and res0.stdout.strip().isdigit():
+            return int(res0.stdout.strip())
         return 0
     res = git_run(repo_dir, ["rev-list", "--count", "origin/main..HEAD"], timeout=15)
     if res.returncode == 0 and res.stdout.strip().isdigit():
@@ -408,6 +429,8 @@ def ensure_repo_ready(
                 *GIT_SAFE_CONFIG,
                 "-c",
                 "core.compression=1",
+                "-c",
+                "init.defaultBranch=main",
                 "clone",
                 "--",
                 f"git@github.com:{github_repo}.git",
@@ -431,6 +454,10 @@ def ensure_repo_ready(
     if github_repo:
         _verify_origin_url(repo_dir, github_repo, deadline=deadline)
 
+    # Normalize unborn HEAD on freshly created empty repos to refs/heads/main so first push to `main` succeeds
+    if git_run(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=15, deadline=deadline).returncode != 0:
+        git_run(repo_dir, ["symbolic-ref", "HEAD", "refs/heads/main"], timeout=15, deadline=deadline)
+
     st = git_run(repo_dir, ["status", "--porcelain"], timeout=30, deadline=deadline)
     if st.returncode != 0:
         raise RuntimeError(f"git status failed: {st.stderr.strip()}")
@@ -453,8 +480,6 @@ def ensure_repo_ready(
                     f"git pull --ff-only origin main failed (branches diverged?): {p_res.stderr.strip()}"
                 )
 
-    _ensure_gitignore_entries(repo_dir)
-
 
 def commit_and_push_verified(
     repo_dir: str,
@@ -473,6 +498,10 @@ def commit_and_push_verified(
             raise RuntimeError(f"Refusing push: secrets vault {vault_path} resides inside archive repo {repo_dir}")
     if github_repo:
         _verify_origin_url(repo_dir, github_repo, deadline=deadline)
+    if git_run(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=15, deadline=deadline).returncode != 0:
+        git_run(repo_dir, ["symbolic-ref", "HEAD", "refs/heads/main"], timeout=15, deadline=deadline)
+    # Write/refresh .gitignore strictly inside mutating commit transactions (never during read-only prep/query!)
+    _ensure_gitignore_entries(repo_dir)
 
     _sweep_stale_stage_dirs(repo_dir)
 
@@ -792,6 +821,7 @@ def rebuild_index_files(
     stats: Dict[str, Any],
     github_repo: str,
     state_dir: Optional[str] = None,
+    secret_backend: str = "none",
 ) -> None:
     """Stream index.json, INDEX.md, and STE100 README.md atomically with 0600 permissions and escaped Markdown."""
     repo_dir = os.path.abspath(os.path.expanduser(repo_dir))
@@ -831,6 +861,41 @@ def rebuild_index_files(
     )
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
+    if secret_backend == "none":
+        sec_badge = '<img src="https://img.shields.io/badge/Secrets-Redacted%20Only-2EA043?style=for-the-badge&amp;logo=gnuprivacyguard&amp;logoColor=white" alt="Secrets Redacted Only" width="218" height="28" /> '
+        sec_lines = [
+            "- Kanzetl scans every exported file for API keys, tokens, passwords, and private keys.",
+            "- It replaces each secret in GitHub files with a reference tag (`[REDACTED:<LABEL>#<hash8>]`) and verifies zero leaks before push.",
+            "- Under the default `none` backend, Kanzetl stores zero secrets locally.",
+        ]
+        vault_cmds = [
+            "# Check secret backend status",
+            "kanzetl vault status",
+        ]
+    elif secret_backend == "local_file":
+        sec_badge = '<img src="https://img.shields.io/badge/Secret%20Vault-chmod%20600-2EA043?style=for-the-badge&amp;logo=gnuprivacyguard&amp;logoColor=white" alt="Secret Vault chmod 600" width="232" height="28" /> '
+        sec_lines = [
+            "- Kanzetl scans every exported file for API keys, tokens, passwords, and private keys.",
+            "- It replaces each secret in GitHub files with a reference tag (`[REDACTED:<LABEL>#<hash8>]`).",
+            "- Optional `local_file` backend saves originals locally outside this Git repository with mode `0600`.",
+        ]
+        vault_cmds = [
+            "# Check secret backend status or list reference tags",
+            "kanzetl vault status",
+            "kanzetl vault list",
+        ]
+    else:
+        sec_badge = '<img src="https://img.shields.io/badge/Secrets-Pluggable%20Backends-2EA043?style=for-the-badge&amp;logo=gnuprivacyguard&amp;logoColor=white" alt="Pluggable Secret Backends" width="256" height="28" /> '
+        sec_lines = [
+            "- Kanzetl scans every exported file for API keys, tokens, passwords, and private keys.",
+            "- It replaces each secret in GitHub files with a reference tag (`[REDACTED:<LABEL>#<hash8>]`).",
+            f"- Scrubbed credentials are forwarded via pluggable backend `{_md_inline(secret_backend, 64)}` (never stored in this Git repository).",
+        ]
+        vault_cmds = [
+            "# Check secret backend status",
+            "kanzetl vault status",
+        ]
+
     readme = [
         "# Kanzetl — Cold Storage for Agent Context",
         "",
@@ -844,8 +909,8 @@ def rebuild_index_files(
         '<img src="https://img.shields.io/badge/Antigravity-agy-4285F4?style=for-the-badge&amp;logo=google&amp;logoColor=white" alt="Antigravity agy" width="175" height="28" /> '
         '<img src="https://img.shields.io/badge/Claude%20Code-Anthropic-D97757?style=for-the-badge&amp;logo=anthropic&amp;logoColor=white" alt="Claude Code" width="230" height="28" /> '
         '<img src="https://img.shields.io/badge/Codex-OpenAI-412991?style=for-the-badge&amp;logo=openai&amp;logoColor=white" alt="OpenAI Codex" width="141" height="28" /> '
-        '<img src="https://img.shields.io/badge/Secret%20Vault-chmod%20600-2EA043?style=for-the-badge&amp;logo=gnuprivacyguard&amp;logoColor=white" alt="Secret Vault chmod 600" width="232" height="28" /> '
-        '<img src="https://img.shields.io/badge/Dependencies-Zero-0E7490?style=for-the-badge" alt="Zero Dependencies" width="177" height="28" /> '
+        + sec_badge
+        + '<img src="https://img.shields.io/badge/Dependencies-Zero-0E7490?style=for-the-badge" alt="Zero Dependencies" width="177" height="28" /> '
         '<img src="https://img.shields.io/badge/Memory-Agnostic-6D28D9?style=for-the-badge" alt="Memory Agnostic" width="169" height="28" />',
         "",
         "> **Kanz** (*Arabic*: treasure store) + **Tsetl** (*Yiddish*: index card)",
@@ -864,11 +929,8 @@ def rebuild_index_files(
         "- **Subagent results (`subagent_resources/`)**: Kanzetl keeps only final deliverables and Markdown artifacts for each root session.",
         "- **Excluded data**: Kanzetl removes automated warmup runs, test harnesses, raw tool logs, and temporary media from local disk. It does not store that data in this repository.",
         "",
-        "### 2. Separate Secrets Before Upload",
-        "- Kanzetl scans every exported file for API keys, tokens, passwords, and private keys.",
-        "- It replaces each secret in GitHub files with a reference tag (`[REDACTED:<LABEL>#<hash8>]`).",
-        "- It saves each original secret locally in `~/.config/kanzetl/vault/secrets_vault.json` with mode `0600` and a `.bak` backup.",
-        "- Kanzetl never stores the secret vault inside this Git repository.",
+        "### 2. Redact Secrets Before Upload",
+        *sec_lines,
         "",
         "### 3. Verify Remote Storage Before Deletion",
         "- Kanzetl pulls updates with `git pull --ff-only`, commits new records, and pushes to `origin/main`.",
@@ -923,9 +985,7 @@ def rebuild_index_files(
         "kanzetl config set retention_days.human 14",
         "kanzetl config protect --add-pattern 'Confidential'",
         "",
-        "# List secret references or read one original secret locally",
-        "kanzetl vault list",
-        "kanzetl vault lookup <LABEL#hash8>",
+        *vault_cmds,
         "",
         "# Preview a sync or install hooks for a harness",
         "kanzetl sync --dry-run",

@@ -70,6 +70,7 @@ _ENV_KEYWORDS_LOWER = (
     "stripe_secret",
     "webhook_secret",
     "webhooksecret",
+    "bw_session",
     "x-api-key",
     "x-auth-token",
     "private-token",
@@ -360,13 +361,13 @@ _PATTERN_SPECS: List[Tuple[str, bool, Callable[[str], bool], re.Pattern[str]]] =
         True,
         lambda low: (("=" in low or ":" in low) and _has_env_secret_keyword_lower(low)),
         re.compile(
-            r'(?i)((?:\\?["\'])?\b(?:[A-Z0-9_]{0,40}(?:API_KEY|APIKEY|API_TOKEN|APITOKEN|SECRET_KEY|SECRETKEY|ACCESS_SECRET|ACCESS_KEY|ACCESSKEY|ACCESS_TOKEN|ACCESSTOKEN|REFRESH_TOKEN|REFRESHTOKEN|AUTH_TOKEN|AUTHTOKEN|BOT_TOKEN|BOTTOKEN|GITHUB_TOKEN|PRIVATE_KEY|PRIVATEKEY|CLIENT_SECRET|CLIENTSECRET|SESSION_SECRET|JWT_SECRET|SIGNING_SECRET|ENCRYPTION_KEY|MASTER_KEY|PASSWORD|PGPASSWORD|R2_SECRET_ACCESS_KEY|STRIPE_SECRET|WEBHOOK_SECRET|WEBHOOKSECRET)|X-API-Key|X-Auth-Token|PRIVATE-TOKEN)(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?)([^\s\'"`\\,;}{)&]{8,4096})'
+            r'(?i)((?:\\?["\'])?\b(?:[A-Z0-9_]{0,40}(?:API_KEY|APIKEY|API_TOKEN|APITOKEN|SECRET_KEY|SECRETKEY|ACCESS_SECRET|ACCESS_KEY|ACCESSKEY|ACCESS_TOKEN|ACCESSTOKEN|REFRESH_TOKEN|REFRESHTOKEN|AUTH_TOKEN|AUTHTOKEN|BOT_TOKEN|BOTTOKEN|GITHUB_TOKEN|PRIVATE_KEY|PRIVATEKEY|CLIENT_SECRET|CLIENTSECRET|SESSION_SECRET|JWT_SECRET|SIGNING_SECRET|ENCRYPTION_KEY|MASTER_KEY|PASSWORD|PGPASSWORD|R2_SECRET_ACCESS_KEY|STRIPE_SECRET|WEBHOOK_SECRET|WEBHOOKSECRET)|BW_SESSION|X-API-Key|X-Auth-Token|PRIVATE-TOKEN)(?:\\?["\'])?\s*[:=]\s*(?:\\?["\'])?)([^\s\'"`\\,;}{)&]{8,4096})'
         ),
     ),
 ]
 
 _GROUP2_LABELS = {"BEARER_TOKEN", "BASIC_AUTH", "CSRF_TOKEN", "ENV_SECRET_ASSIGNMENT", "URL_CREDENTIALS"}
-_SYMBOLIC_PREFIXES = ("services/", "forge/", "vault:", "env:", "${", "YOUR_", "REPLACE_", "REDACTED", "EXAMPLE_")
+_SYMBOLIC_PREFIXES = ("services/", "vault:", "env:", "${", "YOUR_", "REPLACE_", "REDACTED", "EXAMPLE_")
 _PLACEHOLDER_ANGLE_RE = re.compile(r"^<[A-Za-z0-9_.\-]{1,64}>$")
 _MAX_LEN_BY_LABEL: Dict[str, int] = {
     "PRIVATE_KEY": 16384,
@@ -563,10 +564,21 @@ def scrub_text_and_capture(
                         pem_tail = text.find("-----", pem_end + 9, min(n, pem_end + 80))
                         split_at = (pem_tail + 4) if pem_tail != -1 else min(n, pem_end + 64)
                 end = min(n, split_at + 1)
-        out_parts.append(_scrub_single_window(text[pos:end], meta, captured, seen_refs, max_captures))
+        part = _scrub_single_window(text[pos:end], meta, captured, seen_refs, max_captures)
+        # Re-scrub a +-4096 char stitch window across adjacent chunk seams so tokens straddling
+        # delimiter-free or space-split boundaries (e.g. `Bearer <tok>` or `PASSWORD: <val>`) never slip through.
+        if out_parts:
+            stitch_half = 4096
+            prev_tail = out_parts[-1][-stitch_half:]
+            curr_head = part[:stitch_half]
+            seam_raw = prev_tail + curr_head
+            seam_clean = _scrub_single_window(seam_raw, meta, captured, seen_refs, max_captures)
+            if seam_clean != seam_raw:
+                out_parts[-1] = out_parts[-1][: len(out_parts[-1]) - len(prev_tail)] + seam_clean
+                part = part[len(curr_head) :]
+        out_parts.append(part)
         pos = end
 
-    # If any chunk boundary had zero delimiters (e.g. solid base64/binary), run a tiny stitch-window check
     joined = "".join(out_parts)
     return joined, captured
 

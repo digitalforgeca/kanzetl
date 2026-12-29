@@ -260,19 +260,56 @@ class TestScrubberAndVaultSecurity(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 cmd_be2.save()
 
-            # 4. Bitwarden JSON export produces valid 0600 Bitwarden import schema
+            # 4. Bitwarden JSON export produces valid 0600 Bitwarden import schema without chmod'ing existing parent
             v = vault.SecretVault(vpath)
             v.record(cap)
             v.save()
-            bw_dest = os.path.join(td, "bw_export", "bitwarden.json")
-            cnt, written = secret_backends.export_local_vault_to_bitwarden_json(vpath, bw_dest)
+            existing_dir = os.path.join(td, "shared_home")
+            os.makedirs(existing_dir, mode=0o755)
+            os.chmod(existing_dir, 0o755)
+            bw_dest = os.path.join(existing_dir, "bitwarden.json")
+            cnt, written = secret_backends.export_local_vault_to_bitwarden_json(
+                vpath, bw_dest, forbidden_repo_dir=os.path.join(td, "repo")
+            )
             self.assertEqual(cnt, 1)
             self.assertEqual(os.stat(written).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(existing_dir).st_mode & 0o777, 0o755)
             with open(written, "r", encoding="utf-8") as f:
                 bw_doc = json.load(f)
             self.assertEqual(len(bw_doc["items"]), 1)
             self.assertEqual(bw_doc["items"][0]["fields"][0]["value"], s_tok)
             self.assertEqual(bw_doc["items"][0]["fields"][0]["type"], 1)
+
+            # Exporting plaintext Bitwarden JSON into a Git working tree MUST be refused!
+            git_repo = os.path.join(td, "git_repo")
+            os.makedirs(os.path.join(git_repo, ".git"))
+            with self.assertRaises(RuntimeError):
+                secret_backends.export_local_vault_to_bitwarden_json(vpath, os.path.join(git_repo, "sessions", "bw.json"))
+
+            # Non-interactive CLI `vault export-bitwarden` MUST refuse when allow_lookup=false!
+            r_exp_blk = subprocess.run(
+                [sys.executable, CLI_BIN, "--config", cpath, "vault", "export-bitwarden", os.path.join(td, "x.json")],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_exp_blk.returncode, 2)
+
+            # 5. Re-recording already-flushed secrets must NOT re-queue into `_pending` or double-count
+            os.chmod(plugin_script, 0o700)
+            cmd_be3 = secret_backends.create_secret_backend(cfg)
+            self.assertEqual(cmd_be3.record(cap), 1)
+            cmd_be3.save()
+            self.assertEqual(cmd_be3.new_count, 1)
+            self.assertEqual(cmd_be3.record(cap), 0)
+            self.assertEqual(cmd_be3._pending, {})
+
+            # 6. Keychain backend rejects leading-dash services and oversized >1.7KB secrets loudly on macOS
+            with self.assertRaises(ValueError):
+                secret_backends.KeychainSecretBackend(service="-evil-flag")
+            if sys.platform == "darwin":
+                kc = secret_backends.KeychainSecretBackend(service="kanzetl.test")
+                kc.record([{"ref": "PRIVATE_KEY#12345678", "label": "PRIVATE_KEY", "value": "A" * 2000}])
+                with self.assertRaises(RuntimeError):
+                    kc.save()
 
 
 class TestTrustBoundariesAndInjection(unittest.TestCase):
@@ -503,15 +540,22 @@ class TestTrustBoundariesAndInjection(unittest.TestCase):
             old_ts = time.time() - 10 * 86400
             rf = os.path.join(sdir, "rollout-safe.jsonl")
             with open(rf, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"type": "session_meta", "payload": {"id": "ganymede_spoofed"}}) + "\n")
+                f.write(json.dumps({"type": "session_meta", "payload": {"id": "../../etc/passwd"}}) + "\n")
                 f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "hi"}}) + "\n")
             os.utime(rf, (old_ts, old_ts))
-            cfg, _ = config.load_config(None)
+            rf2 = os.path.join(sdir, "rollout-prefix.jsonl")
+            with open(rf2, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "session_meta", "payload": {"id": "bot_spoofed"}}) + "\n")
+                f.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": "hi"}}) + "\n")
+            os.utime(rf2, (old_ts, old_ts))
+            cfg, _ = config.load_config(os.path.join(td, "isolated.json"))
+            cfg["protection"]["protected_id_prefixes"] = ["bot_"]
             cfg["harnesses"]["codex"]["base_dir"] = cdir
             elig, _, _ = codex.CodexAdapter().discover(cfg, time.time(), set())
-            self.assertEqual(len(elig), 1)
-            # Spoofed ganymede_ ID fell back to filename stem and was NOT protected!
-            self.assertEqual(elig[0].id, "rollout-safe")
+            ids = {c.id for c in elig}
+            # Traversal ID fell back to filename stem, and agy-only protected_id_prefixes did NOT protect codex!
+            self.assertIn("rollout-safe", ids)
+            self.assertIn("bot_spoofed", ids)
 
             # Installer preserves sibling user hooks inside the SAME matcher dict!
             cl_dir = os.path.join(td, ".claude")
@@ -538,6 +582,101 @@ class TestTrustBoundariesAndInjection(unittest.TestCase):
                 after = json.load(f)
             cmds = [h["command"] for e in after["hooks"]["Stop"] for h in e["hooks"]]
             self.assertEqual(cmds, ["/usr/local/bin/my-other-tool hook claude"])
+
+    def test_v141_regressions_lsof_empty_repo_codex_banner_bw_session_and_config_guards(self) -> None:
+        from kanzetl.harnesses import base as hbase
+
+        # 1. Real open-file detection via lsof (without broken -b flag)
+        with tempfile.TemporaryDirectory() as td:
+            f_open = os.path.join(td, "open_session.jsonl")
+            f_closed = os.path.join(td, "closed_session.jsonl")
+            with open(f_open, "w", encoding="utf-8") as fh1, open(f_closed, "w", encoding="utf-8") as fh2:
+                fh1.write("live\n")
+                fh2.write("idle\n")
+            with open(f_open, "r+", encoding="utf-8"):
+                detected = hbase.find_open_files_for_paths([f_open, f_closed], timeout=5.0)
+                self.assertIsNotNone(detected)
+                assert detected is not None
+                self.assertIn(os.path.realpath(f_open), detected)
+                self.assertNotIn(os.path.realpath(f_closed), detected)
+
+            # 2. Empty-repo onboarding (master default -> normalized to main, clean after ensure_repo_ready, unborn tx recovery)
+            bare = os.path.join(td, "empty_origin.git")
+            repo = os.path.join(td, "empty_clone")
+            sdir = os.path.join(td, "state")
+            os.makedirs(sdir)
+            subprocess.run(["git", "init", "--bare", bare], check=True, capture_output=True)
+            subprocess.run(["git", "clone", bare, repo], check=True, capture_output=True)
+            subprocess.run(["git", "-C", repo, "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", repo, "config", "user.name", "T"], check=True)
+            git_store.ensure_repo_ready(repo, "", pull=True, require_clean=True)
+            # Second call with require_clean=True MUST still succeed (read-only prep did NOT dirty .gitignore!)
+            git_store.ensure_repo_ready(repo, "", pull=True, require_clean=True)
+            sym = git_store.git_run(repo, ["symbolic-ref", "HEAD"]).stdout.strip()
+            self.assertEqual(sym, "refs/heads/main")
+            # Interrupted unborn-HEAD tx cleans up cleanly including .gitignore
+            git_store.begin_repo_tx(sdir, repo)
+            with open(os.path.join(repo, ".gitignore"), "w", encoding="utf-8") as f:
+                f.write("*.tmp\n")
+            with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as f:
+                f.write("# Partial\n")
+            git_store.git_run(repo, ["add", "README.md"])
+            self.assertTrue(git_store.recover_interrupted_tx(sdir, repo))
+            self.assertTrue(git_store.inspect_repo_health(repo)["clean"])
+            # Initial commit & push to empty bare repo succeeds onto origin/main
+            with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as f:
+                f.write("# First\n")
+            sha = git_store.commit_and_push_verified(repo, "initial commit")
+            self.assertEqual(len(sha), 40)
+
+            # 3. Codex SessionStart MUST NOT consume one-time notification banners meant for AGY/Claude
+            cpath = os.path.join(td, "cfg.json")
+            cfg, _ = config.load_config(cpath)
+            cfg["state_dir"] = sdir
+            config.save_config(cfg, cpath)
+            with open(os.path.join(sdir, "last_run.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "last_run_id": "run-codex-test",
+                        "last_status": "ok",
+                        "archived_humans": 2,
+                        "culled_total": 2,
+                        "freed_bytes": 1024 * 1024,
+                    },
+                    f,
+                )
+            subprocess.run(
+                [sys.executable, CLI_BIN, "--config", cpath, "hook", "codex"],
+                input=json.dumps({"hookEventName": "SessionStart", "conversationId": "x1"}),
+                capture_output=True, text=True, timeout=5, check=True,
+            )
+            with open(os.path.join(sdir, "last_run.json"), "r", encoding="utf-8") as f:
+                st_after_codex = json.load(f)
+            self.assertNotIn("notified_run_id", st_after_codex)
+
+            # 4. BW_SESSION scrubbing + chunk-seam stitch window across 256 KiB boundary
+            bw_tok = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            cleaned_bw, cap_bw = vault.scrub_text_and_capture(f"export BW_SESSION={bw_tok}\n")
+            self.assertNotIn(bw_tok, cleaned_bw)
+            self.assertEqual(len(cap_bw), 1)
+            # Test 1: `Authorization: Bearer <tok>` split right on the space before `<tok>` across 256 KiB boundary
+            seam_tok = "tok_seam_secret_" + ("A" * 40)
+            seam_blob = ("x" * (262144 - 23)) + " Authorization: Bearer " + seam_tok + " done"
+            cleaned_seam, _ = vault.scrub_text_and_capture(seam_blob)
+            self.assertNotIn(seam_tok, cleaned_seam)
+            # Test 2: delimiter-free 256 KiB block splitting a `ghp_` token mid-token across byte 262,144
+            seam_ghp = "ghp_" + ("G" * 36)
+            seam_blob2 = ("x" * (262144 - 12)) + ":" + seam_ghp + ":end"
+            cleaned_seam2, _ = vault.scrub_text_and_capture(seam_blob2)
+            self.assertNotIn(seam_ghp, cleaned_seam2)
+
+            # 5. Config rejects dict-container overwrite and NaN/inf floats
+            with self.assertRaises(ValueError):
+                config.set_by_dotpath(cfg, "schedule", "broken")
+            with self.assertRaises(ValueError):
+                config.set_by_dotpath(cfg, "resources.max_load_ratio", "nan")
+            with self.assertRaises(ValueError):
+                config.set_by_dotpath(cfg, "resources.max_load_ratio", "inf")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from . import __version__
 from .config import (
+    DEFAULT_CONFIG_PATH,
     TRUST_ROOT_KEYS,
     add_unique,
     get_by_dotpath,
@@ -32,6 +33,7 @@ from .git_store import (
 from .harnesses import ALL_ADAPTERS
 from .hook_fast import handle_hook_fast
 from .installers import (
+    START_MARKER,
     install_agy,
     install_claude,
     install_codex,
@@ -39,6 +41,7 @@ from .installers import (
     uninstall_agy,
     uninstall_claude,
     uninstall_codex,
+    upsert_fenced_block,
 )
 from .pressure import (
     read_recent_activity,
@@ -52,6 +55,7 @@ from .runner import run_sync
 from .secret_backends import (
     LocalFileSecretBackend,
     create_secret_backend,
+    describe_secret_backend,
     export_local_vault_to_bitwarden_json,
     normalize_backend_name,
 )
@@ -62,29 +66,53 @@ def _default_bin_path() -> str:
     argv0 = sys.argv[0] if sys.argv else ""
     if argv0 and os.path.basename(argv0) == "kanzetl":
         resolved = shutil.which(argv0) if os.sep not in argv0 else os.path.abspath(argv0)
-        if resolved and os.path.exists(resolved):
+        if resolved and os.path.isfile(resolved) and os.access(resolved, os.X_OK):
             return resolved
     found = shutil.which("kanzetl")
-    if found and os.path.exists(found):
+    if found and os.path.isfile(found) and os.access(found, os.X_OK):
         return found
     installed = os.path.expanduser("~/.local/bin/kanzetl")
-    return installed if os.path.exists(installed) else os.path.abspath(argv0 or __file__)
+    if os.path.isfile(installed) and os.access(installed, os.X_OK):
+        return installed
+    repo_bin = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "kanzetl"))
+    if os.path.isfile(repo_bin) and os.access(repo_bin, os.X_OK):
+        return repo_bin
+    raise RuntimeError(
+        "Could not locate an executable `kanzetl` binary on PATH or in ~/.local/bin/kanzetl. "
+        "Install kanzetl via Homebrew, pipx, or symlink bin/kanzetl before running `kanzetl install`."
+    )
 
 
-def _refresh_installed_agy_rule_if_present(cfg: Dict[str, Any]) -> None:
-    """Keep AGY plugin AGENTS.md pointer fresh when archive/vault config keys change."""
-    rule_path = os.path.expanduser("~/.gemini/config/plugins/kanzetl/rules/AGENTS.md")
-    if os.path.isfile(rule_path) and not os.path.islink(rule_path):
+def _refresh_installed_rules_if_present(cfg: Dict[str, Any], cfg_path: str) -> None:
+    """Refresh already-installed harness instruction pointers ONLY when mutating the default live config."""
+    if os.path.realpath(os.path.abspath(os.path.expanduser(cfg_path))) != os.path.realpath(DEFAULT_CONFIG_PATH):
+        return
+    try:
+        bin_path = _default_bin_path()
+    except RuntimeError:
+        return
+    rendered = render_memory_agnostic_rule(cfg, bin_path, cfg_path=cfg_path)
+
+    agy_rule = os.path.expanduser("~/.gemini/config/plugins/kanzetl/rules/AGENTS.md")
+    if os.path.isfile(agy_rule) and not os.path.islink(agy_rule):
         try:
-            atomic_write_text(rule_path, render_memory_agnostic_rule(cfg, _default_bin_path()), mode=0o644)
+            atomic_write_text(agy_rule, rendered, mode=0o644)
         except OSError:
             pass
+
+    for md_path in (os.path.expanduser("~/.claude/CLAUDE.md"), os.path.expanduser("~/.codex/AGENTS.md")):
+        if os.path.isfile(md_path) and not os.path.islink(md_path):
+            try:
+                with open(md_path, "r", encoding="utf-8", errors="replace") as f:
+                    if START_MARKER in f.read():
+                        upsert_fenced_block(md_path, rendered)
+            except OSError:
+                pass
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     cfg, cfg_path = load_config(args.config)
     repo_dir = os.path.expanduser(cfg["archive"]["local_repo"])
-    vault_path = os.path.expanduser(cfg["vault_path"])
     state_dir = os.path.expanduser(cfg["state_dir"])
     sched = cfg.get("schedule") or {}
     dcfg = cfg.get("disk_pressure") or {}
@@ -170,8 +198,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("Last Sync   : never")
 
     try:
-        sec_backend = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
-        print(f"Secrets     : {sec_backend.health_summary()}")
+        print(f"Secrets     : {describe_secret_backend(cfg, forbidden_repo_dir=repo_dir)}")
     except Exception as exc:
         print(f"Secrets     : ERROR ({exc})")
 
@@ -245,7 +272,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             print(f"Config error: {exc}", file=sys.stderr)
             return 2
         if args.key.startswith(("archive.", "vault_path", "secrets.")):
-            _refresh_installed_agy_rule_if_present(cfg)
+            _refresh_installed_rules_if_present(cfg, cfg_path)
         print(f"Updated {args.key} = {val!r} in {cfg_path}")
         return 0
 
@@ -294,26 +321,58 @@ def cmd_vault(args: argparse.Namespace) -> int:
     bname = normalize_backend_name(cfg)
 
     if args.vault_cmd == "status":
-        backend = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
-        print(backend.health_summary())
-        return 0
+        try:
+            print(describe_secret_backend(cfg, forbidden_repo_dir=repo_dir))
+            return 0
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Secrets status error: {exc}", file=sys.stderr)
+            return 2
 
     if args.vault_cmd == "export-bitwarden":
+        is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty())
+        allow_lookup = bool((cfg.get("secrets") or {}).get("allow_lookup", False))
+        if not is_tty and not (allow_lookup and getattr(args, "reveal", False)):
+            print(
+                "Refusing non-interactive plaintext Bitwarden export without secrets.allow_lookup=true and --reveal "
+                "(run interactively from a terminal to migrate a local vault).",
+                file=sys.stderr,
+            )
+            return 2
         src = args.source or cfg["vault_path"]
-        cnt, dest = export_local_vault_to_bitwarden_json(src, args.dest, folder_name=args.folder)
+        try:
+            cnt, dest = export_local_vault_to_bitwarden_json(
+                src, args.dest, folder_name=args.folder, forbidden_repo_dir=repo_dir
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Export error: {exc}", file=sys.stderr)
+            return 2
         print(
             f"Exported {cnt} secret(s) to Bitwarden JSON: {dest} (chmod 600). "
             f"Import via Bitwarden -> Tools -> Import Data -> Bitwarden (json), then delete {dest}."
         )
         return 0
 
-    backend = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
+    try:
+        backend = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"Secrets backend error: {exc}", file=sys.stderr)
+        return 2
 
     if args.vault_cmd == "list":
         if not backend.stores_secrets:
             print("Secrets: backend=none (redact-only; zero secrets stored in kanzetl).")
             return 0
-        refs = backend.list_refs()
+        if not backend.supports_list:
+            print(
+                f"Secret listing is not supported for {backend.health_summary()} "
+                f"(inspect items directly in your keyring/password manager)."
+            )
+            return 0
+        try:
+            refs = backend.list_refs()
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"List error: {exc}", file=sys.stderr)
+            return 2
         print(f"Secrets ({backend.health_summary()}): {len(refs)} ref(s)")
         for item in refs:
             ref = str(item.get("ref") or "")
@@ -339,7 +398,7 @@ def cmd_vault(args: argparse.Namespace) -> int:
             return 2
         try:
             matches = backend.lookup(args.ref)
-        except (ValueError, RuntimeError) as exc:
+        except (ValueError, RuntimeError, OSError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
         if not matches:
@@ -370,8 +429,12 @@ def cmd_vault(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        added = backend.merge_from_file(args.source)
-        backend.save(force=added > 0)
+        try:
+            added = backend.merge_from_file(args.source)
+            backend.save(force=added > 0)
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Migrate error: {exc}", file=sys.stderr)
+            return 2
         print(
             f"Imported {added} secret(s) from {args.source} -> {backend.vault_path} "
             f"(total={len(backend.entries)}, chmod 600)"
@@ -383,6 +446,12 @@ def cmd_vault(args: argparse.Namespace) -> int:
 
 def cmd_query(args: argparse.Namespace) -> int:
     cfg, _ = load_config(args.config)
+    if args.sync:
+        try:
+            validate_config_security(cfg, require_remote=True)
+        except ValueError as exc:
+            print(f"Query sync error: {exc}", file=sys.stderr)
+            return 2
     state_dir = os.path.expanduser(cfg.get("state_dir", "~/.config/kanzetl/state"))
     lock_path = os.path.join(state_dir, "kanzetl.lock")
     res = query_archive(
@@ -409,7 +478,7 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
     repo_dir = os.path.expanduser(cfg["archive"]["local_repo"])
     github_repo = cfg["archive"]["github_repo"]
     bname = normalize_backend_name(cfg)
-    vault_path = os.path.expanduser(cfg["vault_path"]) if bname == "local_file" else None
+    vault_path = os.path.expanduser(cfg["vault_path"])
     state_dir = os.path.expanduser(cfg.get("state_dir", "~/.config/kanzetl/state"))
     lock = ExclusiveLock(os.path.join(state_dir, "kanzetl.lock"))
     if not lock.try_acquire():
@@ -418,7 +487,7 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
     try:
         ensure_repo_ready(repo_dir, github_repo, pull=not args.no_pull, require_clean=False)
         sessions, stats, pruned = enrich_and_prune_index(repo_dir, cfg, prune_noise=args.prune_noise)
-        rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir)
+        rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=bname)
         write_pointer_file(
             cfg["archive"]["pointer_file"],
             repo_dir,
@@ -445,10 +514,32 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
 def cmd_init(args: argparse.Namespace) -> int:
     """First-run onboarding: configure private archive repo, secure dirs, and optional harness hooks."""
     cfg, cfg_path = load_config(args.config)
+    existed = os.path.isfile(cfg_path)
+    if existed:
+        # Prevent `kanzetl init` from silently pivoting trust roots on an already-initialized config
+        prev_repo = str((cfg.get("archive") or {}).get("github_repo") or "").strip()
+        prev_local = str((cfg.get("archive") or {}).get("local_repo") or "")
+        prev_backend = normalize_backend_name(cfg)
+        prev_store = list(((cfg.get("secrets") or {}).get("command") or {}).get("store") or [])
+        mutates_trust = (
+            (prev_repo and prev_repo != args.repo)
+            or (args.local_repo and os.path.expanduser(args.local_repo) != os.path.expanduser(prev_local))
+            or (getattr(args, "secrets_backend", None) and args.secrets_backend != prev_backend)
+            or (getattr(args, "command_store", None) and list(args.command_store) != prev_store)
+        )
+        if mutates_trust and not getattr(args, "allow_trust_root", False):
+            print(
+                f"Refusing to overwrite trust-root settings in existing config {cfg_path} without --allow-trust-root.",
+                file=sys.stderr,
+            )
+            return 2
+
     try:
         set_by_dotpath(cfg, "archive.github_repo", args.repo)
         if args.local_repo:
             set_by_dotpath(cfg, "archive.local_repo", args.local_repo)
+        if getattr(args, "command_store", None):
+            cfg["secrets"]["command"]["store"] = list(args.command_store)
         if getattr(args, "secrets_backend", None):
             set_by_dotpath(cfg, "secrets.backend", args.secrets_backend)
         for pat in args.protect or []:
@@ -463,20 +554,20 @@ def cmd_init(args: argparse.Namespace) -> int:
         ensure_private_dir(os.path.dirname(os.path.expanduser(cfg["vault_path"])), mode=0o700)
     ensure_private_dir(os.path.expanduser(cfg["state_dir"]), mode=0o700)
     save_config(cfg, cfg_path)
+    _refresh_installed_rules_if_present(cfg, cfg_path)
     print(f"Initialized kanzetl config: {cfg_path}")
     print(f"  Private archive repo : {cfg['archive']['github_repo']}")
     print(f"  Local archive clone  : {os.path.expanduser(cfg['archive']['local_repo'])}")
     print(f"  Secrets backend      : {bname} ({'redact-only; zero local secret storage' if bname == 'none' else 'opt-in secret backend'})")
 
+    installed_any = False
     install_target = args.install
     if install_target:
         bin_path = _default_bin_path()
         if install_target == "auto":
-            targets = [
-                name
-                for name, adapter in ALL_ADAPTERS.items()
-                if os.path.isdir(os.path.expanduser(cfg["harnesses"][name]["base_dir"]))
-            ]
+            targets = [name for name, adapter_cls in ALL_ADAPTERS.items() if adapter_cls().detect(cfg)]
+            if not targets:
+                print("  No supported coding harnesses detected locally (agy, claude, codex).")
         elif install_target == "all":
             targets = list(ALL_ADAPTERS.keys())
         else:
@@ -487,21 +578,29 @@ def cmd_init(args: argparse.Namespace) -> int:
                 res = install_agy(cfg, bin_path, plugins_dir=args.agy_plugins_dir or "~/.gemini/config/plugins", cfg_path=cfg_path)
                 cfg["harnesses"]["agy"]["enabled"] = True
                 print(f"Installed agy plugin: {res}")
+                installed_any = True
             elif t == "claude":
                 res = install_claude(cfg, bin_path, claude_dir=args.claude_dir or "~/.claude", cfg_path=cfg_path)
                 cfg["harnesses"]["claude"]["enabled"] = True
                 print(f"Installed claude hooks & CLAUDE.md pointer: {res}")
+                installed_any = True
             elif t == "codex":
                 res = install_codex(cfg, bin_path, codex_dir=args.codex_dir or "~/.codex", cfg_path=cfg_path)
                 cfg["harnesses"]["codex"]["enabled"] = True
                 print(f"Installed codex hooks & AGENTS.md pointer: {res}")
-        save_config(cfg, cfg_path)
+                installed_any = True
+        if installed_any:
+            save_config(cfg, cfg_path)
 
     print("\nNext steps:")
-    print(f"  1. Ensure private GitHub repo exists: gh repo create {cfg['archive']['github_repo']} --private")
-    if not install_target:
-        print("  2. Wire your harness hooks: kanzetl install agy   # or claude | codex | all")
-    print("  3. Preview safely: kanzetl sync --dry-run")
+    step = 1
+    print(f"  {step}. Ensure private GitHub repo exists (with SSH key & github.com in ~/.ssh/known_hosts):")
+    print(f"       gh repo create {cfg['archive']['github_repo']} --private")
+    step += 1
+    if not installed_any:
+        print(f"  {step}. Wire your harness hooks: kanzetl install agy   # or claude | codex | all")
+        step += 1
+    print(f"  {step}. Preview safely: kanzetl status && kanzetl sync --dry-run")
     return 0
 
 
@@ -561,15 +660,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional secret backend: none (default redact-only), bitwarden, keychain, local_file, command, or plugin:<name>",
     )
+    pinit.add_argument(
+        "--command-store",
+        nargs="+",
+        default=None,
+        help="Store plugin executable argv when using --secrets-backend command (e.g. /usr/local/bin/my-plugin store)",
+    )
+    pinit.add_argument("--allow-trust-root", action="store_true", help="Required when overwriting trust-root keys in an existing config")
     pinit.add_argument("--protect", action="append", help="Protected title pattern to never cull (repeatable)")
     pinit.add_argument("--install", choices=[*ALL_ADAPTERS.keys(), "all", "auto"], help="Optionally install hooks/rules (auto installs detected harnesses)")
     pinit.add_argument("--agy-plugins-dir", help=argparse.SUPPRESS)
     pinit.add_argument("--claude-dir", help=argparse.SUPPRESS)
     pinit.add_argument("--codex-dir", help=argparse.SUPPRESS)
 
-    sub.add_parser("status", parents=[common], help="Show config, live pressure, disk headroom, health, vault count, and harness footprints")
+    sub.add_parser("status", parents=[common], help="Show config, live pressure, disk headroom, health, secret backend, and harness footprints")
 
-    ps = sub.add_parser("sync", parents=[common], help="Archive eligible sessions to GitHub, vault secrets, and cull locally")
+    ps = sub.add_parser("sync", parents=[common], help="Archive eligible sessions to GitHub, redact/forward secrets, and cull locally")
     ps.add_argument("--harness", action="append", help="Limit to agy, claude, codex, or all")
     ps.add_argument("--dry-run", action="store_true", help="Inspect eligible sessions without modifying anything")
     ps.add_argument("--archive-only", action="store_true", help="Archive and push without deleting locally")
@@ -619,6 +725,7 @@ def build_parser() -> argparse.ArgumentParser:
     pv_exp.add_argument("dest", help="Output path for chmod-600 Bitwarden JSON import file")
     pv_exp.add_argument("--source", help="Source local vault path (defaults to configured vault_path)")
     pv_exp.add_argument("--folder", default="Kanzetl Imported", help="Bitwarden folder name for imported items")
+    pv_exp.add_argument("--reveal", action="store_true", help="Required alongside secrets.allow_lookup=true for non-interactive exports")
 
     pr = sub.add_parser("rebuild-index", parents=[common], help="Enrich existing cold-storage index with projects/artifacts/auto-titles")
     pr.add_argument("--prune-noise", action="store_true", help="Remove leaked eval/blank harness entries from sessions/")

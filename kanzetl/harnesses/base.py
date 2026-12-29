@@ -94,11 +94,13 @@ def check_protection(
     """Return (True, reason) if a candidate must NOT be archived or culled."""
     if cand.is_active or cand.id in active_ids:
         return True, "active"
-    # Restrict ganymede_ namespace protection strictly to Antigravity (prevents untrusted ID spoofing)
-    if cand.harness == "agy" and cand.id.startswith("ganymede_"):
-        return True, "ganymede_namespace"
 
     prot = cfg.get("protection") or {}
+    # Optional ID prefix protection (scoped to Antigravity so untrusted JSONL IDs cannot spoof prefixes)
+    id_prefixes = tuple(str(p) for p in (prot.get("protected_id_prefixes") or []) if p)
+    if cand.harness == "agy" and id_prefixes and cand.id.startswith(id_prefixes):
+        return True, "protected_id_prefix"
+
     prot_ids = set(prot.get("protected_ids") or [])
     if cand.id in prot_ids or (cand.root_id and cand.root_id in prot_ids):
         return True, "protected_id"
@@ -210,10 +212,12 @@ def harvest_secrets_from_paths(
     harness: str,
     cid: str,
     title: str,
-    vault: SecretVault,
+    vault: Any,
     should_stop: Optional[Callable[[], Optional[str]]] = None,
 ) -> int:
     """Stream local files in O(1)-RAM 64 KiB overlapping windows (no file-size skip; catches multiline PEMs)."""
+    if vault is None or not getattr(vault, "stores_secrets", True):
+        return 0
     added = 0
     seen_paths: Set[str] = set()
     for p in paths:
@@ -269,8 +273,10 @@ def find_open_files_for_paths(paths: List[str], timeout: float = 2.0) -> Optiona
     open_paths: Set[str] = set()
     for idx in range(0, len(real_paths), 64):
         batch = real_paths[idx : idx + 64]
+        # NOTE: Do NOT pass `-b` with explicit path arguments; on macOS/BSD lsof `-b` skips stat(2)
+        # and fails with `status error: Resource temporarily unavailable`, printing empty stdout.
         res = run_bounded_subprocess(
-            [lsof_bin, "-n", "-P", "-w", "-b", "-Fn", "--", *batch],
+            [lsof_bin, "-n", "-P", "-w", "-Fn", "--", *batch],
             timeout=timeout,
             max_output_bytes=131072,
             label="lsof",
@@ -284,17 +290,15 @@ def find_open_files_for_paths(paths: List[str], timeout: float = 2.0) -> Optiona
         if res.returncode not in (0, 1):
             print(f"  WARN lsof returned rc={res.returncode}; failing closed.", file=sys.stderr)
             return None
+        if res.returncode == 1 and res.stderr.strip():
+            low_err = res.stderr.lower()
+            if any(tok in low_err for tok in ("status error", "usage:", "illegal option", "can't stat", "permission denied")):
+                print("  WARN lsof reported error on open-file probe; failing closed.", file=sys.stderr)
+                return None
         for line in res.stdout.splitlines():
             if line.startswith("n") and len(line) > 1:
                 open_paths.add(os.path.realpath(line[1:]))
     return open_paths
-
-
-def find_open_files_under(directory: str, timeout: float = 2.0) -> Set[str]:
-    """Backwards-compatible helper backed by symlink-safe walker + fast targeted lsof."""
-    candidates = list(iter_regular_files_under(directory))
-    res = find_open_files_for_paths(candidates, timeout=timeout)
-    return set() if res is None else res
 
 
 class HarnessAdapter:

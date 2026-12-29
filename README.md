@@ -15,7 +15,7 @@ Kanzetl works with any active memory system, such as Sulcus, mem0, Supermemory, 
 
 ## Installation
 
-Requires Python 3.9+ and `git` (zero external Python packages).
+Requires Python 3.9+, `git` with SSH auth (`github.com` in `~/.ssh/known_hosts`), and `lsof` (built into macOS; install `lsof` package on minimal Linux for Claude Code/Codex open-file guards). Zero external Python packages.
 
 ### Homebrew (macOS & Linux)
 
@@ -33,9 +33,9 @@ brew install digitalforgeca/tap/kanzetl
 ### pipx / uv
 
 ```bash
-pipx install git+https://github.com/digitalforgeca/kanzetl.git@v1.4.0
+pipx install git+https://github.com/digitalforgeca/kanzetl.git@v1.4.1
 # or
-uv tool install git+https://github.com/digitalforgeca/kanzetl.git@v1.4.0
+uv tool install git+https://github.com/digitalforgeca/kanzetl.git@v1.4.1
 ```
 
 ### From Source
@@ -79,7 +79,7 @@ kanzetl sync --dry-run
   Users who want to retain scrubbed credentials can opt into any pluggable backend (`bitwarden`, `keychain`, `local_file`, external `command` plugins, or Python entry-point plugins `plugin:<name>`).
 - **Verify upload before deletion**: Kanzetl checks that local `HEAD` matches `origin/main` before it deletes any local session.
 - **Protect active work**: Kanzetl skips active sessions, sessions modified in the last 24 hours, pinned sessions, starred sessions, and protected title patterns.
-- **Monitor system pressure and disk space**: `SessionStart` hooks inject live `<kanzetl-status>` context, low-disk alerts, and one-time banners in ~26 ms without starting disk work. `Stop` hooks check host CPU load, VM memory pressure, thermal state, and available disk space before starting low-priority (`nice 19`, disk-throttled, memory-capped) background syncs.
+- **Monitor system pressure and disk space**: `SessionStart` hooks inject live `<kanzetl-status>` context, low-disk alerts, and one-time banners in ~30–60 ms without starting disk work. `Stop` hooks check host CPU load, VM memory pressure, thermal state, and available disk space before starting low-priority (`nice 19`, disk-throttled, memory-capped) background syncs.
 - **React early to low disk space**: When free space drops below threshold (`< 15 GB` or `< 10%`), Kanzetl wakes early with anti-thrashing exponential backoff, reclaims zero-git noise first, protects against `ENOSPC` git corruption (`>= 1024 MB` floor), and archives largest sessions first in micro-batches.
 - **Watch its own footprint**: Every sync streams sessions in O(1) RAM, guards child process groups against zombies/hangs, auto-recovers interrupted transactions, enforces self-RSS ceilings (`256/384 MB`), and logs telemetry in `~/.config/kanzetl/state/activity.jsonl`.
 - **Require no external packages**: Kanzetl uses only the Python 3 standard library and `git`.
@@ -99,7 +99,14 @@ All secret backends default to **write-only** (`secrets.allow_lookup = false`), 
 
 ### External Command Plugin Protocol (`kanzetl-secrets/v1`)
 
-Configure `secrets.command.store` as a trusted executable argv array (never executed through a shell). Kanzetl writes JSON to `stdin`:
+Configure `secrets.command.store` as a JSON array of strings pointing to a trusted executable (never executed through a shell):
+
+```bash
+kanzetl config set secrets.command.store '["/usr/local/bin/my-secret-plugin", "store"]' --allow-trust-root
+kanzetl config set secrets.backend command --allow-trust-root
+```
+
+Kanzetl writes JSON to `stdin`:
 
 ```json
 {

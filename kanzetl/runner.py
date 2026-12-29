@@ -31,7 +31,7 @@ from .git_store import (
 )
 from .harnesses import ALL_ADAPTERS
 from .harnesses.base import SessionCandidate, harvest_secrets_from_paths
-from .hook_fast import MAX_LOG_BYTES, handle_hook_fast, should_trigger_hook
+from .hook_fast import MAX_LOG_BYTES, _rotate_log_if_needed, handle_hook_fast, should_trigger_hook
 from .pressure import (
     append_activity_record,
     evaluate_pressure_gate,
@@ -68,14 +68,6 @@ def _state_paths(cfg: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
         os.path.join(sdir, "kanzetl.log"),
         os.path.join(sdir, "hook_state.lock"),
     )
-
-
-def _rotate_log_if_needed(log_path: str) -> None:
-    try:
-        if os.path.isfile(log_path) and not os.path.islink(log_path) and os.lstat(log_path).st_size > MAX_LOG_BYTES:
-            os.replace(log_path, log_path + ".1")
-    except OSError:
-        pass
 
 
 def _read_last_state(last_run_path: str) -> Dict[str, Any]:
@@ -532,7 +524,6 @@ def _run_sync_locked(
         return 0
 
     vault = create_secret_backend(cfg, forbidden_repo_dir=repo_dir)
-    effective_vault_path = vault_path if vault.name == "local_file" else None
     total_archived_humans = 0
     total_culled = 0
     total_freed = 0
@@ -711,11 +702,10 @@ def _run_sync_locked(
                             wrote_any_digest = True
 
                     vault.save()
-                    if wrote_any_digest or not archive_only:
-                        stats["subagentsCulled"] = int(stats.get("subagentsCulled", 0)) + (
-                            0 if archive_only else len(subs_slice)
+                    if wrote_any_digest:
+                        rebuild_index_files(
+                            repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=vault.name
                         )
-                        rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir)
                         sha = commit_and_push_verified(
                             repo_dir,
                             f"archive({hname}-subagents): {total_highlights} deliverables from {len(subs_slice)} subagents",
@@ -735,7 +725,10 @@ def _run_sync_locked(
                         )
                         total_culled += cnt
                         total_freed += freed
+                        stats["subagentsCulled"] = int(stats.get("subagentsCulled", 0)) + cnt
                         stats["totalReclaimedBytes"] = int(stats.get("totalReclaimedBytes", 0)) + freed
+                        if cnt > 0:
+                            did_repo_work = True
                         print(f"[{hname} subagents] Culled {cnt}/{len(subs_slice)} locally ({fmt_bytes(freed)})")
 
         # 2. Human sessions (O(1)-RAM streaming export -> vault save -> verified push -> local cull)
@@ -749,7 +742,7 @@ def _run_sync_locked(
             if not batch:
                 return
             vault.save()
-            rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir)
+            rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=vault.name)
             sha = commit_and_push_verified(
                 repo_dir,
                 f"archive({hname}-human-{bn}): {len(batch)} sessions",
@@ -875,14 +868,14 @@ def _run_sync_locked(
         ok_head, _ = _has_repo_git_headroom(cfg, extra_bytes=8 * 1024 * 1024)
         if ok_head:
             begin_repo_tx(state_dir, repo_dir)
-            rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir)
+            rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=vault.name)
             last_sha = commit_and_push_verified(
                 repo_dir,
                 "archive(index): refresh cold-storage index",
                 low_priority=background,
                 deadline=deadline,
                 github_repo=github_repo,
-                vault_path=effective_vault_path,
+                vault_path=vault_path,
             )
             clear_repo_tx(state_dir)
             write_pointer_file(
@@ -914,6 +907,8 @@ def _run_sync_locked(
         "culled_total": total_culled,
         "freed_bytes": total_freed,
         "new_secrets": vault.new_count,
+        "redacted_secrets": vault.redacted_count,
+        "secret_backend": vault.name,
         "remote_sha": last_sha,
         "partial": budget_hit,
         "pause_reason": pause_reason,

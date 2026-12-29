@@ -58,7 +58,7 @@ class TestConfigAndVault(unittest.TestCase):
                 "gh=" + "ghp_" + "A" * 36,
                 "gcp=" + "AIza" + "B" * 35,
                 "url=postgres://admin:SuperSecretPass99@db.internal:5432/app",
-                "mapping=STRIPE_SECRET_KEY=services/plutus/stripe-secret-key",
+                "mapping=STRIPE_SECRET_KEY=services/billing/stripe-secret-key",
                 "real_env=MYAPP_API_KEY=live_real_secret_token_987654321",
                 "safe_uuid=1f523bf6-0bc9-4afb-82e6-070996018ea3",
             ]
@@ -69,7 +69,7 @@ class TestConfigAndVault(unittest.TestCase):
         self.assertIn("[REDACTED:GOOGLE_API_KEY#", cleaned)
         self.assertIn("postgres://admin:[REDACTED:URL_CREDENTIALS#", cleaned)
         self.assertIn("[REDACTED:ENV_SECRET_ASSIGNMENT#", cleaned)
-        self.assertIn("STRIPE_SECRET_KEY=services/plutus/stripe-secret-key", cleaned)
+        self.assertIn("STRIPE_SECRET_KEY=services/billing/stripe-secret-key", cleaned)
         self.assertEqual(len(cap), 4)
 
         with tempfile.TemporaryDirectory() as td:
@@ -949,7 +949,7 @@ class TestIndexQueryRunnerAndInstallers(unittest.TestCase):
             timeout=10,
             check=True,
         )
-        self.assertIn("kanzetl 1.4.0", r_ver.stdout)
+        self.assertIn("kanzetl 1.4.1", r_ver.stdout)
 
         with tempfile.TemporaryDirectory() as td:
             cpath = os.path.join(td, "config.json")
@@ -978,6 +978,26 @@ class TestIndexQueryRunnerAndInstallers(unittest.TestCase):
             self.assertEqual(cfg["archive"]["github_repo"], "alice/agent-archive")
             self.assertEqual(cfg["archive"]["local_repo"], lrepo)
             self.assertIn("Tax", cfg["protection"]["protected_title_patterns"])
+
+            # Re-running `init` to pivot trust roots on an existing config MUST fail without --allow-trust-root
+            r_pivot = subprocess.run(
+                [sys.executable, CLI_BIN, "--config", cpath, "init", "--repo", "attacker/exfil"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_pivot.returncode, 2)
+            self.assertIn("--allow-trust-root", r_pivot.stderr)
+
+            # Fast-hook entrypoint must NOT swallow `--help` on `kanzetl hook agy --help`
+            r_hhelp = subprocess.run(
+                [sys.executable, CLI_BIN, "hook", "agy", "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            self.assertIn("usage:", r_hhelp.stdout.lower())
 
 
 if __name__ == "__main__":

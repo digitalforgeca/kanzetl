@@ -130,7 +130,7 @@ def _scan_codex_meta(path: str) -> Dict[str, Any]:
             if payload.get("id"):
                 raw_sid = str(payload["id"]).strip()
                 # Strictly validate untrusted JSONL session_meta.id (blocks traversal, Markdown injection, spoofing)
-                if _SAFE_CODEX_ID_RE.match(raw_sid) and ".." not in raw_sid and not raw_sid.startswith("ganymede_"):
+                if _SAFE_CODEX_ID_RE.match(raw_sid) and ".." not in raw_sid:
                     session_id = raw_sid
             if payload.get("cwd"):
                 cwd = str(payload["cwd"])

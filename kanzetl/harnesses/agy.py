@@ -466,6 +466,7 @@ class AgyAdapter(HarnessAdapter):
         auto_prefixes = tuple(cfg.get("automated_prefixes") or [])
         prot_cfg = cfg.get("protection") or {}
         prot_ids = set(prot_cfg.get("protected_ids") or [])
+        prot_id_prefixes = tuple(str(p) for p in (prot_cfg.get("protected_id_prefixes") or []) if p)
         protect_pins = bool(prot_cfg.get("protect_pinned_and_starred", True))
         bg_max_sess = int((cfg.get("schedule") or {}).get("background_max_sessions", 40))
 
@@ -473,7 +474,7 @@ class AgyAdapter(HarnessAdapter):
             cid
             for cid in (conv_db_ids - listed_ids)
             if cid not in eff_active
-            and not cid.startswith("ganymede_")
+            and not (prot_id_prefixes and cid.startswith(prot_id_prefixes))
             and cid not in prot_ids
             and (now - conv_mtimes.get(cid, 0.0) >= min_idle_sec)
         ]
@@ -693,7 +694,7 @@ class AgyAdapter(HarnessAdapter):
                         continue
                     cid = e.name
                     if (
-                        cid.startswith("ganymede_")
+                        (prot_id_prefixes and cid.startswith(prot_id_prefixes))
                         or cid in eff_active
                         or cid in conv_db_ids
                         or cid in listed_ids

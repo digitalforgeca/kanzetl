@@ -89,18 +89,23 @@ def resolve_trusted_binary(name: str) -> Optional[str]:
             continue
         if pdir not in candidates:
             candidates.append(pdir)
+    uid = os.getuid()
     for d in candidates:
         try:
             st_d = os.stat(d)
             if not stat.S_ISDIR(st_d.st_mode):
                 continue
-            # Reject group- or world-writable directories unless sticky system dir
-            if (st_d.st_mode & 0o022) and not (st_d.st_mode & stat.S_ISVTX):
+            # Unconditionally reject group- or world-writable directories (including sticky /tmp)
+            if st_d.st_mode & 0o022:
                 continue
             cand = os.path.join(d, name)
             if os.path.isfile(cand) and os.access(cand, os.X_OK):
                 st_f = os.stat(cand)
-                if stat.S_ISREG(st_f.st_mode) and (st_f.st_mode & 0o022) == 0:
+                if (
+                    stat.S_ISREG(st_f.st_mode)
+                    and (st_f.st_mode & 0o022) == 0
+                    and st_f.st_uid in (0, uid)
+                ):
                     return cand
         except OSError:
             continue
@@ -633,31 +638,35 @@ def run_bounded_subprocess(
     """Run a child in its own PGID with optional stdin bytes, hard byte cap, hard deadline, and killpg cleanup."""
     t0 = time.monotonic()
     deadline = t0 + max(0.2, float(timeout))
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=env,
-        cwd=cwd,
-        start_new_session=True,
-        close_fds=True,
-        bufsize=0,
-    )
-    pgid = proc.pid
-    _register_pgid(pgid)
-
     out_buf = bytearray()
     err_buf = bytearray()
     timed_out = False
     truncated = False
 
+    proc: Optional[subprocess.Popen[bytes]] = None
+    pgid: Optional[int] = None
     stdin_fd: Optional[int] = None
     stdin_view = memoryview(stdin_bytes) if stdin_bytes is not None else None
     stdin_off = 0
 
     try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+            close_fds=True,
+            bufsize=0,
+        )
+        pgid = proc.pid
+        _register_pgid(pgid)
+
         assert proc.stdout is not None and proc.stderr is not None
+        os.set_blocking(proc.stdout.fileno(), False)
+        os.set_blocking(proc.stderr.fileno(), False)
         if stdin_view is not None and proc.stdin is not None:
             if len(stdin_view) == 0:
                 try:
@@ -701,11 +710,16 @@ def run_bounded_subprocess(
             if stdin_fd is not None and stdin_fd in ready_w and stdin_view is not None:
                 try:
                     written = os.write(stdin_fd, stdin_view[stdin_off : stdin_off + 8192])
-                    stdin_off += written
-                    if stdin_off >= len(stdin_view):
+                    if written <= 0:
                         if proc.stdin is not None:
                             proc.stdin.close()
                         stdin_fd = None
+                    else:
+                        stdin_off += written
+                        if stdin_off >= len(stdin_view):
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+                            stdin_fd = None
                 except (BlockingIOError, InterruptedError):
                     pass
                 except OSError:
@@ -719,6 +733,8 @@ def run_bounded_subprocess(
                 buf, cap = open_fds[fd]
                 try:
                     chunk = os.read(fd, 8192)
+                except (BlockingIOError, InterruptedError):
+                    continue
                 except OSError as exc:
                     if exc.errno == errno.EINTR:
                         continue
@@ -741,38 +757,45 @@ def run_bounded_subprocess(
             except subprocess.TimeoutExpired:
                 timed_out = True
     finally:
-        if proc.stdin is not None:
+        if stdin_view is not None:
             try:
-                proc.stdin.close()
-            except OSError:
+                stdin_view.release()
+            except Exception:
                 pass
-        if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
-        if proc.stderr is not None:
-            try:
-                proc.stderr.close()
-            except OSError:
-                pass
-        if proc.poll() is None:
-            kill_process_group(pgid, grace_sec=0.4)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
+        if proc is not None:
+            if proc.stdin is not None:
                 try:
-                    os.killpg(pgid, signal.SIGKILL)
+                    proc.stdin.close()
                 except OSError:
                     pass
+            if proc.stdout is not None:
                 try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
+                    proc.stdout.close()
+                except OSError:
                     pass
-        _unregister_pgid(pgid)
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            if proc.poll() is None and pgid is not None:
+                kill_process_group(pgid, grace_sec=0.4)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+        if pgid is not None:
+            _unregister_pgid(pgid)
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
-    rc = -1 if timed_out else int(proc.returncode if proc.returncode is not None else -1)
+    rc = -1 if (timed_out or proc is None or proc.returncode is None) else int(proc.returncode)
     _record_child_metric(
         {
             "cmd": label or (os.path.basename(cmd[0]) if cmd else "child"),

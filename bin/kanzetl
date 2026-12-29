@@ -1,44 +1,16 @@
 #!/usr/bin/env python3
-"""Executable wrapper for kanzetl CLI with <15ms fast-path for lifecycle hooks."""
+"""Executable wrapper for kanzetl CLI delegating to the fast-hook entrypoint."""
 
 from __future__ import annotations
 
 import os
 import sys
-from typing import Optional
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-
-def _try_fast_hook() -> Optional[int]:
-    """Bypass heavy CLI imports (argparse, urllib, ssl, regexes) on hot hook invocations."""
-    argv = sys.argv[1:]
-    cfg_path = None
-    i = 0
-    while i < len(argv):
-        if argv[i] == "--config" and i + 1 < len(argv):
-            cfg_path = argv[i + 1]
-            i += 2
-            continue
-        if argv[i] == "hook" and i + 1 < len(argv):
-            harness = argv[i + 1]
-            if harness in ("agy", "claude", "codex"):
-                # Allow trailing --config too
-                if i + 3 < len(argv) and argv[i + 2] == "--config":
-                    cfg_path = argv[i + 3]
-                from kanzetl.hook_fast import handle_hook_fast
-
-                return handle_hook_fast(harness, config_path=cfg_path, cli_bin=os.path.abspath(__file__))
-        break
-    return None
-
+from kanzetl.entrypoint import main
 
 if __name__ == "__main__":
-    fast_rc = _try_fast_hook()
-    if fast_rc is not None:
-        raise SystemExit(fast_rc)
-    from kanzetl.cli import main
-
     raise SystemExit(main())

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import abc
 import json
+import math
 import os
 import re
 import stat
@@ -24,15 +25,18 @@ import sys
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .process_safety import atomic_write_text, ensure_private_dir, resolve_trusted_binary, run_bounded_subprocess
-from .vault import SecretVault, scrub_text
+from .process_safety import atomic_write_text, resolve_trusted_binary, run_bounded_subprocess
+from .vault import SecretVault, _is_inside_git_repo, scrub_text
 
 BUILTIN_SECRET_BACKENDS = frozenset({"none", "local_file", "bitwarden", "keychain", "command"})
 PLUGIN_BACKEND_RE = re.compile(r"^plugin:[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-_SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
-_SAFE_FOLDER_RE = re.compile(r"^[A-Za-z0-9 ._-]{1,128}$")
+# Must start with alphanumeric (prevents leading-dash CLI flag injection in `security` / `secret-tool` / `bw`)
+_SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SAFE_FOLDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,127}$")
 _EXACT_REF_RE = re.compile(r"^[A-Z0-9_]+#[0-9a-f]{8}$")
 _EXACT_HASH_RE = re.compile(r"^[0-9a-f]{8}$")
+# macOS `/usr/bin/security -i` uses a fixed 4096-byte fgets() line buffer; keep full command safely below it
+_MACOS_SECURITY_MAX_HEX_CHARS = 3500
 
 
 def normalize_backend_name(cfg: Dict[str, Any]) -> str:
@@ -44,7 +48,7 @@ def normalize_backend_name(cfg: Dict[str, Any]) -> str:
 
 
 def validate_secret_backend_config(cfg: Dict[str, Any]) -> None:
-    """Validate secrets.* config keys strictly (no shell injection, valid backend name)."""
+    """Validate secrets.* config keys strictly (no shell injection, valid backend name, finite timeout)."""
     scfg = cfg.get("secrets")
     if scfg is None:
         return
@@ -56,18 +60,24 @@ def validate_secret_backend_config(cfg: Dict[str, Any]) -> None:
             f"Invalid secrets.backend {bname!r}; expected one of "
             f"{sorted(BUILTIN_SECRET_BACKENDS)} or 'plugin:<name>'"
         )
-    bw = scfg.get("bitwarden") or {}
-    if isinstance(bw, dict):
+    bw = scfg.get("bitwarden")
+    if bw is not None:
+        if not isinstance(bw, dict):
+            raise ValueError("secrets.bitwarden must be a JSON object")
         folder = str(bw.get("folder") or "Kanzetl")
         if not _SAFE_FOLDER_RE.match(folder):
             raise ValueError(f"Invalid secrets.bitwarden.folder: {folder!r}")
-    kc = scfg.get("keychain") or {}
-    if isinstance(kc, dict):
+    kc = scfg.get("keychain")
+    if kc is not None:
+        if not isinstance(kc, dict):
+            raise ValueError("secrets.keychain must be a JSON object")
         svc = str(kc.get("service") or "kanzetl.secrets")
         if not _SAFE_SERVICE_RE.match(svc):
             raise ValueError(f"Invalid secrets.keychain.service: {svc!r}")
-    cmd_cfg = scfg.get("command") or {}
-    if isinstance(cmd_cfg, dict):
+    cmd_cfg = scfg.get("command")
+    if cmd_cfg is not None:
+        if not isinstance(cmd_cfg, dict):
+            raise ValueError("secrets.command must be a JSON object")
         for field in ("store", "list", "lookup"):
             argv = cmd_cfg.get(field) or []
             if not isinstance(argv, list) or not all(isinstance(x, str) for x in argv):
@@ -80,8 +90,40 @@ def validate_secret_backend_config(cfg: Dict[str, Any]) -> None:
             if not store_argv or not store_argv[0].strip():
                 raise ValueError("secrets.command.store must be a non-empty argv list when secrets.backend='command'")
         timeout_s = cmd_cfg.get("timeout_seconds", 30)
-        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s < 1 or timeout_s > 300:
-            raise ValueError("secrets.command.timeout_seconds must be between 1 and 300")
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(float(timeout_s))
+            or timeout_s < 1
+            or timeout_s > 300
+        ):
+            raise ValueError("secrets.command.timeout_seconds must be a finite number between 1 and 300")
+
+
+def _assert_safe_ancestor_dirs(path: str) -> None:
+    """Walk every ancestor directory of path, rejecting group/world-writable non-sticky dirs and writable symlink parents."""
+    uid = os.getuid()
+    cur = os.path.dirname(os.path.abspath(path))
+    seen: Set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot stat ancestor directory {cur!r}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            # Symlinked ancestor (e.g. /var -> /private/var on macOS) is safe ONLY if symlink's parent is non-writable
+            p_st = os.stat(os.path.dirname(cur))
+            if (p_st.st_mode & 0o022) or p_st.st_uid not in (0, uid):
+                raise RuntimeError(f"Refusing secret plugin under writable symlink ancestor: {cur!r}")
+        else:
+            # Reject group/world-writable dirs unconditionally (even sticky /tmp)
+            if (st.st_mode & 0o022) or st.st_uid not in (0, uid):
+                raise RuntimeError(f"Refusing secret plugin inside writable or untrusted directory: {cur!r}")
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
 
 
 def _resolve_command_argv(argv: List[str]) -> List[str]:
@@ -89,18 +131,18 @@ def _resolve_command_argv(argv: List[str]) -> List[str]:
     if not argv or not argv[0].strip():
         raise RuntimeError("Secret plugin command argv is empty")
     exe = os.path.expanduser(argv[0].strip())
+    uid = os.getuid()
     if os.sep in exe:
         if not os.path.isabs(exe):
             raise RuntimeError(f"Refusing relative secret plugin executable path: {exe!r}")
+        _assert_safe_ancestor_dirs(exe)
         real_exe = os.path.realpath(exe)
+        _assert_safe_ancestor_dirs(real_exe)
         st = os.stat(real_exe)
         if not stat.S_ISREG(st.st_mode) or not os.access(real_exe, os.X_OK):
             raise RuntimeError(f"Secret plugin executable is not an executable regular file: {real_exe!r}")
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise RuntimeError(f"Refusing group/world-writable secret plugin executable: {real_exe!r}")
-        parent_st = os.stat(os.path.dirname(real_exe))
-        if parent_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise RuntimeError(f"Refusing secret plugin inside group/world-writable directory: {real_exe!r}")
+        if (st.st_mode & 0o022) or st.st_uid not in (0, uid):
+            raise RuntimeError(f"Refusing untrusted or writable secret plugin executable: {real_exe!r}")
         resolved = real_exe
     else:
         found = resolve_trusted_binary(exe)
@@ -126,11 +168,29 @@ def _sanitize_meta_text(raw: str, max_len: int = 160) -> str:
     return cleaned[:max_len]
 
 
+def _ref_matches_query(ref: str, q: str) -> bool:
+    if ref == q:
+        return True
+    if len(q) == 8 and _EXACT_HASH_RE.match(q) and ref.endswith("#" + q):
+        return True
+    return False
+
+
+def _find_entrypoint_matches(plugin_id: str) -> List[Any]:
+    from importlib import metadata as importlib_metadata
+
+    eps_all = importlib_metadata.entry_points()
+    if hasattr(eps_all, "select"):
+        return list(eps_all.select(group="kanzetl.secret_backends", name=plugin_id))
+    return [ep for ep in eps_all.get("kanzetl.secret_backends", []) if ep.name == plugin_id]
+
+
 class SecretBackend(abc.ABC):
     """Uniform interface implemented by all built-in and plugin secret backends."""
 
     name: str = "none"
     stores_secrets: bool = False
+    supports_list: bool = True
     supports_lookup: bool = False
 
     def __init__(self) -> None:
@@ -163,6 +223,7 @@ class NullSecretBackend(SecretBackend):
 
     name = "none"
     stores_secrets = False
+    supports_list = False
     supports_lookup = False
 
     def __init__(self) -> None:
@@ -190,8 +251,9 @@ class LocalFileSecretBackend(SecretBackend):
 
     name = "local_file"
     stores_secrets = True
+    supports_list = True
 
-    def __init__(self, vault_path: str, *, forbidden_repo_dir: Optional[str] = None, allow_lookup: bool = True) -> None:
+    def __init__(self, vault_path: str, *, forbidden_repo_dir: Optional[str] = None, allow_lookup: bool = False) -> None:
         super().__init__()
         self.vault = SecretVault(vault_path, forbidden_repo_dir=forbidden_repo_dir)
         self.supports_lookup = bool(allow_lookup)
@@ -260,6 +322,7 @@ class BitwardenSecretBackend(SecretBackend):
 
     name = "bitwarden"
     stores_secrets = True
+    supports_list = True
 
     def __init__(self, folder_name: str = "Kanzetl", *, allow_lookup: bool = False, timeout: float = 30.0) -> None:
         super().__init__()
@@ -282,27 +345,45 @@ class BitwardenSecretBackend(SecretBackend):
         env["BITWARDENCLI_NO_COLOR"] = "1"
         return env
 
+    def _parse_bw_json(self, res: Any, label: str) -> Any:
+        if res.timed_out or res.returncode != 0:
+            raise RuntimeError(f"Bitwarden `{label}` failed (rc={res.returncode})")
+        if res.truncated:
+            raise RuntimeError(f"Bitwarden `{label}` output exceeded size cap; aborting safely")
+        try:
+            return json.loads(res.stdout.strip() or "null")
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Bitwarden `{label}` returned invalid JSON") from exc
+
     def _ensure_unlocked(self, bw: str) -> None:
         res = run_bounded_subprocess([bw, "status"], timeout=self.timeout, env=self._bw_env(), label="bw")
-        if res.timed_out or res.returncode != 0:
-            raise RuntimeError(f"Bitwarden `bw status` failed (rc={res.returncode})")
-        try:
-            st = json.loads(res.stdout.strip() or "{}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("Bitwarden `bw status` returned invalid JSON") from exc
-        if st.get("status") != "unlocked":
+        st = self._parse_bw_json(res, "bw status") or {}
+        if not isinstance(st, dict) or st.get("status") != "unlocked":
+            status_val = st.get("status", "locked") if isinstance(st, dict) else "unknown"
             raise RuntimeError(
-                f"Bitwarden vault is {st.get('status', 'locked')!r}; unlock via `export BW_SESSION=$(bw unlock --raw)` before syncing"
+                f"Bitwarden vault is {status_val!r}; unlock via `export BW_SESSION=$(bw unlock --raw)` before syncing"
             )
 
-    def _ensure_folder_id(self, bw: str) -> str:
-        res = run_bounded_subprocess([bw, "list", "folders"], timeout=self.timeout, env=self._bw_env(), label="bw")
-        if res.timed_out or res.returncode != 0:
-            raise RuntimeError("Bitwarden `bw list folders` failed")
-        folders = json.loads(res.stdout.strip() or "[]")
+    def _find_folder_id(self, bw: str) -> str:
+        res = run_bounded_subprocess(
+            [bw, "list", "folders"],
+            timeout=self.timeout,
+            max_output_bytes=2 * 1024 * 1024,
+            env=self._bw_env(),
+            label="bw",
+        )
+        folders = self._parse_bw_json(res, "bw list folders") or []
+        if not isinstance(folders, list):
+            raise RuntimeError("Bitwarden `bw list folders` returned non-list payload")
         for f in folders:
             if isinstance(f, dict) and f.get("name") == self.folder_name and f.get("id"):
                 return str(f["id"])
+        return ""
+
+    def _ensure_folder_id(self, bw: str) -> str:
+        fid = self._find_folder_id(bw)
+        if fid:
+            return fid
         enc = run_bounded_subprocess(
             [bw, "encode"],
             timeout=self.timeout,
@@ -319,10 +400,8 @@ class BitwardenSecretBackend(SecretBackend):
             stdin_bytes=enc.stdout.strip().encode("utf-8"),
             label="bw",
         )
-        if cr.timed_out or cr.returncode != 0:
-            raise RuntimeError("Bitwarden `bw create folder` failed")
-        created = json.loads(cr.stdout.strip() or "{}")
-        fid = str(created.get("id") or "")
+        created = self._parse_bw_json(cr, "bw create folder") or {}
+        fid = str(created.get("id") or "") if isinstance(created, dict) else ""
         if not fid:
             raise RuntimeError("Bitwarden folder creation returned no folder ID")
         return fid
@@ -331,9 +410,9 @@ class BitwardenSecretBackend(SecretBackend):
         added = 0
         for item in captured_list:
             ref = str(item.get("ref") or "")
-            if not ref:
+            if not ref or ref in self._flushed_refs:
                 continue
-            is_new = ref not in self._pending and ref not in self._flushed_refs
+            is_new = ref not in self._pending
             if is_new:
                 self.redacted_count += 1
                 added += 1
@@ -370,17 +449,16 @@ class BitwardenSecretBackend(SecretBackend):
         lst = run_bounded_subprocess(
             [bw, "list", "items", "--folderid", folder_id],
             timeout=self.timeout,
-            max_output_bytes=2 * 1024 * 1024,
+            max_output_bytes=4 * 1024 * 1024,
             env=self._bw_env(),
             label="bw",
         )
-        if lst.timed_out or lst.returncode != 0:
-            raise RuntimeError("Bitwarden `bw list items` failed")
-        for it in json.loads(lst.stdout.strip() or "[]"):
-            if isinstance(it, dict) and isinstance(it.get("name"), str):
-                existing_names.add(it["name"])
+        items = self._parse_bw_json(lst, "bw list items") or []
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict) and isinstance(it.get("name"), str):
+                    existing_names.add(it["name"])
 
-        stored_now = 0
         for ref, entry in list(self._pending.items()):
             item_name = f"kanzetl: {ref}"
             if item_name in existing_names:
@@ -423,39 +501,32 @@ class BitwardenSecretBackend(SecretBackend):
                 raise RuntimeError(f"Bitwarden `bw create item` failed for {ref}")
             self._flushed_refs.add(ref)
             del self._pending[ref]
-            stored_now += 1
-        self.new_count += stored_now
+            self.new_count += 1
 
     def list_refs(self) -> List[Dict[str, Any]]:
         bw = self._bw_bin()
         self._ensure_unlocked(bw)
-        res = run_bounded_subprocess([bw, "list", "folders"], timeout=self.timeout, env=self._bw_env(), label="bw")
-        if res.timed_out or res.returncode != 0:
-            raise RuntimeError("Bitwarden `bw list folders` failed")
-        fid = next(
-            (str(f["id"]) for f in json.loads(res.stdout.strip() or "[]") if isinstance(f, dict) and f.get("name") == self.folder_name),
-            "",
-        )
+        fid = self._find_folder_id(bw)
         if not fid:
             return []
         lst = run_bounded_subprocess(
             [bw, "list", "items", "--folderid", fid],
             timeout=self.timeout,
-            max_output_bytes=2 * 1024 * 1024,
+            max_output_bytes=4 * 1024 * 1024,
             env=self._bw_env(),
             label="bw",
         )
-        if lst.timed_out or lst.returncode != 0:
-            raise RuntimeError("Bitwarden `bw list items` failed")
+        items = self._parse_bw_json(lst, "bw list items") or []
         out: List[Dict[str, Any]] = []
-        for it in json.loads(lst.stdout.strip() or "[]"):
-            if not isinstance(it, dict):
-                continue
-            nm = str(it.get("name") or "")
-            if nm.startswith("kanzetl: "):
-                ref = nm[len("kanzetl: ") :]
-                lbl = ref.split("#", 1)[0] if "#" in ref else ""
-                out.append({"ref": ref, "label": lbl, "occurrences": 1, "sample_title": f"folder:{self.folder_name}"})
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                nm = str(it.get("name") or "")
+                if nm.startswith("kanzetl: "):
+                    ref = nm[len("kanzetl: ") :]
+                    lbl = ref.split("#", 1)[0] if "#" in ref else ""
+                    out.append({"ref": ref, "label": lbl, "occurrences": 1, "sample_title": f"folder:{self.folder_name}"})
         return sorted(out, key=lambda r: r["ref"])
 
     def lookup(self, ref_or_hash: str) -> List[Dict[str, Any]]:
@@ -467,30 +538,34 @@ class BitwardenSecretBackend(SecretBackend):
         q = _validate_exact_ref_query(ref_or_hash)
         bw = self._bw_bin()
         self._ensure_unlocked(bw)
+        fid = self._find_folder_id(bw)
+        if not fid:
+            return []
+        # Scope strictly to configured folder so unrelated personal vault items are never loaded into memory
         lst = run_bounded_subprocess(
-            [bw, "list", "items", "--search", q],
+            [bw, "list", "items", "--folderid", fid, "--search", q],
             timeout=self.timeout,
-            max_output_bytes=2 * 1024 * 1024,
+            max_output_bytes=4 * 1024 * 1024,
             env=self._bw_env(),
             label="bw",
         )
-        if lst.timed_out or lst.returncode != 0:
-            raise RuntimeError("Bitwarden lookup failed")
+        items = self._parse_bw_json(lst, "bw list items") or []
         matches: List[Dict[str, Any]] = []
-        for it in json.loads(lst.stdout.strip() or "[]"):
-            if not isinstance(it, dict):
-                continue
-            nm = str(it.get("name") or "")
-            if not nm.startswith("kanzetl: "):
-                continue
-            ref = nm[len("kanzetl: ") :]
-            if ref == q or (len(q) == 8 and ref.endswith("#" + q)):
-                val = ""
-                for fld in it.get("fields") or []:
-                    if isinstance(fld, dict) and fld.get("name") == "secret":
-                        val = str(fld.get("value") or "")
-                        break
-                matches.append({"ref": ref, "label": ref.split("#", 1)[0], "value": val, "occurrences": []})
+        if isinstance(items, list):
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                nm = str(it.get("name") or "")
+                if not nm.startswith("kanzetl: "):
+                    continue
+                ref = nm[len("kanzetl: ") :]
+                if _ref_matches_query(ref, q):
+                    val = ""
+                    for fld in it.get("fields") or []:
+                        if isinstance(fld, dict) and fld.get("name") == "secret":
+                            val = str(fld.get("value") or "")
+                            break
+                    matches.append({"ref": ref, "label": ref.split("#", 1)[0], "value": val, "occurrences": []})
         return matches
 
     def health_summary(self) -> str:
@@ -504,6 +579,7 @@ class KeychainSecretBackend(SecretBackend):
 
     name = "keychain"
     stores_secrets = True
+    supports_list = False
 
     def __init__(self, service: str = "kanzetl.secrets", *, allow_lookup: bool = False, timeout: float = 20.0) -> None:
         super().__init__()
@@ -519,9 +595,9 @@ class KeychainSecretBackend(SecretBackend):
         added = 0
         for item in captured_list:
             ref = str(item.get("ref") or "")
-            if not ref:
+            if not ref or ref in self._flushed_refs:
                 continue
-            is_new = ref not in self._pending and ref not in self._flushed_refs
+            is_new = ref not in self._pending
             if is_new:
                 self.redacted_count += 1
                 added += 1
@@ -535,37 +611,42 @@ class KeychainSecretBackend(SecretBackend):
     def save(self, force: bool = False) -> None:
         if not self._pending:
             return
-        stored_now = 0
         if sys.platform == "darwin":
             sec = resolve_trusted_binary("security")
             if not sec:
                 raise RuntimeError("macOS `security` tool not found in trusted PATH")
-            lines: List[str] = []
-            refs = list(self._pending.keys())
-            for ref in refs:
-                entry = self._pending[ref]
+            # Invoke ONE item per `security -i` process so partial failures can NEVER be masked by last-cmd rc=0,
+            # pass `-T ""` so `/usr/bin/security` is not auto-trusted on the item ACL, and enforce the 4096-byte
+            # fgets line limit explicitly rather than truncating or echoing hex bytes to stderr.
+            for ref, entry in list(self._pending.items()):
                 if not _EXACT_REF_RE.match(ref):
                     raise ValueError(f"Unsafe keychain ref format: {ref!r}")
                 hex_val = str(entry["value"]).encode("utf-8").hex()
-                # Pass hex secret via stdin (`security -i`) so plaintext never appears in argv/ps
-                lines.append(
-                    f'add-generic-password -U -s "{self.service}" -a "{ref}" -l "kanzetl:{ref}" -X "{hex_val}"'
-                )
-            script = ("\n".join(lines) + "\n").encode("utf-8")
-            res = run_bounded_subprocess([sec, "-i"], timeout=self.timeout, stdin_bytes=script, label="security")
-            if res.timed_out or res.returncode != 0:
-                raise RuntimeError(f"macOS Keychain store failed (rc={res.returncode})")
-            for ref in refs:
+                if len(hex_val) > _MACOS_SECURITY_MAX_HEX_CHARS:
+                    raise RuntimeError(
+                        f"Secret {ref} ({len(entry['value'])} bytes) exceeds macOS `security -i` ~1.7 KB line cap; "
+                        f"use 'bitwarden', 'command', or 'local_file' backend for large PEM/JWT secrets"
+                    )
+                line = (
+                    f'add-generic-password -U -T "" -s "{self.service}" -a "{ref}" '
+                    f'-l "kanzetl:{ref}" -X "{hex_val}"\n'
+                ).encode("utf-8")
+                res = run_bounded_subprocess([sec, "-i"], timeout=self.timeout, stdin_bytes=line, label="security")
+                err_low = res.stderr.lower()
+                if res.timed_out or res.returncode != 0 or "security:" in err_low or "errsec" in err_low:
+                    raise RuntimeError(f"macOS Keychain store failed for {ref} (rc={res.returncode})")
                 self._flushed_refs.add(ref)
                 del self._pending[ref]
-                stored_now += 1
+                self.new_count += 1
         else:
             st_bin = resolve_trusted_binary("secret-tool")
             if not st_bin:
                 raise RuntimeError("Linux `secret-tool` not found in trusted PATH")
             for ref, entry in list(self._pending.items()):
+                if not _EXACT_REF_RE.match(ref):
+                    raise ValueError(f"Unsafe keychain ref format: {ref!r}")
                 res = run_bounded_subprocess(
-                    [st_bin, "store", f"--label=kanzetl:{ref}", "service", self.service, "account", ref],
+                    [st_bin, "store", f"--label=kanzetl:{ref}", "--", "service", self.service, "account", ref],
                     timeout=self.timeout,
                     stdin_bytes=str(entry["value"]).encode("utf-8"),
                     label="secret-tool",
@@ -574,8 +655,7 @@ class KeychainSecretBackend(SecretBackend):
                     raise RuntimeError(f"secret-tool store failed for {ref} (rc={res.returncode})")
                 self._flushed_refs.add(ref)
                 del self._pending[ref]
-                stored_now += 1
-        self.new_count += stored_now
+                self.new_count += 1
 
     def lookup(self, ref_or_hash: str) -> List[Dict[str, Any]]:
         if not self.supports_lookup:
@@ -597,12 +677,21 @@ class KeychainSecretBackend(SecretBackend):
             )
             if res.returncode != 0:
                 return []
-            return [{"ref": q, "label": q.split("#", 1)[0], "value": res.stdout.rstrip("\r\n"), "occurrences": []}]
+            raw_val = res.stdout.rstrip("\r\n")
+            # macOS `security -w` emits hex when the stored item contains newlines or non-ASCII bytes
+            if len(raw_val) >= 2 and len(raw_val) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", raw_val):
+                try:
+                    decoded = bytes.fromhex(raw_val).decode("utf-8")
+                    if any(ch in decoded for ch in ("\n", "\r")) or not decoded.isascii():
+                        raw_val = decoded
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            return [{"ref": q, "label": q.split("#", 1)[0], "value": raw_val, "occurrences": []}]
         st_bin = resolve_trusted_binary("secret-tool")
         if not st_bin:
             raise RuntimeError("Linux `secret-tool` not found")
         res = run_bounded_subprocess(
-            [st_bin, "lookup", "service", self.service, "account", q],
+            [st_bin, "lookup", "--", "service", self.service, "account", q],
             timeout=self.timeout,
             label="secret-tool",
         )
@@ -638,6 +727,7 @@ class CommandSecretBackend(SecretBackend):
         self.store_argv = list(store_argv)
         self.list_argv = list(list_argv or [])
         self.lookup_argv = list(lookup_argv or [])
+        self.supports_list = bool(self.list_argv)
         self.supports_lookup = bool(allow_lookup and self.lookup_argv)
         self.timeout = float(timeout)
         self._pending: Dict[str, Dict[str, Any]] = {}
@@ -647,9 +737,9 @@ class CommandSecretBackend(SecretBackend):
         added = 0
         for item in captured_list:
             ref = str(item.get("ref") or "")
-            if not ref:
+            if not ref or ref in self._flushed_refs:
                 continue
-            is_new = ref not in self._pending and ref not in self._flushed_refs
+            is_new = ref not in self._pending
             if is_new:
                 self.redacted_count += 1
                 added += 1
@@ -681,8 +771,9 @@ class CommandSecretBackend(SecretBackend):
         payload = json.dumps({"protocol": "kanzetl-secrets/v1", "action": "store_batch", "entries": entries}).encode("utf-8")
         res = run_bounded_subprocess(cmd, timeout=self.timeout, stdin_bytes=payload, label="secret-plugin")
         if res.timed_out or res.returncode != 0:
-            err_hint = scrub_text(res.stderr.strip())[:160]
-            raise RuntimeError(f"Secret plugin store command failed (rc={res.returncode}): {err_hint}")
+            # Never echo raw plugin stderr verbatim — plugins might log bare secret values without prefixes
+            why = "timed out" if res.timed_out else f"rc={res.returncode}"
+            raise RuntimeError(f"Secret plugin store command failed ({why}; check plugin logs directly)")
         stored = len(entries)
         if res.stdout.strip():
             try:
@@ -698,13 +789,16 @@ class CommandSecretBackend(SecretBackend):
 
     def list_refs(self) -> List[Dict[str, Any]]:
         if not self.list_argv:
-            return []
+            raise RuntimeError("External command secret backend has no secrets.command.list configured.")
         cmd = _resolve_command_argv(self.list_argv)
         payload = json.dumps({"protocol": "kanzetl-secrets/v1", "action": "list"}).encode("utf-8")
         res = run_bounded_subprocess(cmd, timeout=self.timeout, stdin_bytes=payload, label="secret-plugin")
-        if res.timed_out or res.returncode != 0:
+        if res.timed_out or res.returncode != 0 or res.truncated:
             raise RuntimeError(f"Secret plugin list command failed (rc={res.returncode})")
-        data = json.loads(res.stdout.strip() or "{}")
+        try:
+            data = json.loads(res.stdout.strip() or "{}")
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Secret plugin list command returned invalid JSON") from exc
         refs = data.get("refs") if isinstance(data, dict) else data
         if not isinstance(refs, list):
             raise RuntimeError("Secret plugin list command must return a JSON list or {'refs': [...]}")
@@ -731,21 +825,39 @@ class CommandSecretBackend(SecretBackend):
         cmd = _resolve_command_argv(self.lookup_argv)
         payload = json.dumps({"protocol": "kanzetl-secrets/v1", "action": "lookup", "ref": q}).encode("utf-8")
         res = run_bounded_subprocess(cmd, timeout=self.timeout, stdin_bytes=payload, label="secret-plugin")
-        if res.timed_out or res.returncode != 0:
+        if res.timed_out or res.returncode != 0 or res.truncated:
             return []
-        data = json.loads(res.stdout.strip() or "{}")
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict) and "value" in x]
-        if isinstance(data, dict) and "value" in data:
-            return [
+        try:
+            data = json.loads(res.stdout.strip() or "{}")
+        except json.JSONDecodeError:
+            return []
+        raw_items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        out: List[Dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict) or "value" not in item:
+                continue
+            ref = str(item.get("ref") or (q if len(raw_items) == 1 else ""))
+            if not ref or not _ref_matches_query(ref, q):
+                continue
+            raw_occs = item.get("occurrences") if isinstance(item.get("occurrences"), list) else []
+            safe_occs = [
                 {
-                    "ref": str(data.get("ref") or q),
-                    "label": str(data.get("label") or (q.split("#", 1)[0] if "#" in q else "")),
-                    "value": str(data["value"]),
-                    "occurrences": data.get("occurrences") if isinstance(data.get("occurrences"), list) else [],
+                    "conversationId": str(o.get("conversationId") or "")[:80],
+                    "title": _sanitize_meta_text(str(o.get("title") or ""), 120),
+                    "source": str(o.get("source") or "")[:120],
                 }
+                for o in raw_occs
+                if isinstance(o, dict)
             ]
-        return []
+            out.append(
+                {
+                    "ref": ref,
+                    "label": str(item.get("label") or (ref.split("#", 1)[0] if "#" in ref else "")),
+                    "value": str(item["value"]),
+                    "occurrences": safe_occs,
+                }
+            )
+        return out
 
     def health_summary(self) -> str:
         mode = "read/write" if self.supports_lookup else "write-only"
@@ -753,27 +865,49 @@ class CommandSecretBackend(SecretBackend):
         return f"backend=command (store={exe}, {mode})"
 
 
-def _load_entrypoint_plugin(plugin_id: str, cfg: Dict[str, Any], repo_dir: Optional[str]) -> SecretBackend:
+def _load_entrypoint_plugin(
+    plugin_id: str, cfg: Dict[str, Any], repo_dir: Optional[str], *, allow_lookup: bool
+) -> SecretBackend:
     """Load an external Python entry-point plugin registered under group `kanzetl.secret_backends`."""
     try:
-        from importlib import metadata as importlib_metadata
-    except ImportError as exc:
-        raise RuntimeError("importlib.metadata is unavailable for plugin loading") from exc
-
-    eps_all = importlib_metadata.entry_points()
-    if hasattr(eps_all, "select"):
-        matches = list(eps_all.select(group="kanzetl.secret_backends", name=plugin_id))
-    else:
-        matches = [ep for ep in eps_all.get("kanzetl.secret_backends", []) if ep.name == plugin_id]
+        matches = _find_entrypoint_matches(plugin_id)
+    except Exception as exc:
+        raise RuntimeError(f"Failed inspecting entry_points for secret plugin {plugin_id!r}: {exc}") from exc
     if not matches:
         raise RuntimeError(
             f"Secret backend plugin {plugin_id!r} not found in entry_points group 'kanzetl.secret_backends'"
+        )
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Ambiguous secret backend plugin {plugin_id!r}: {len(matches)} entry points registered"
         )
     factory = matches[0].load()
     instance = factory(cfg, repo_dir=repo_dir)
     if not isinstance(instance, SecretBackend):
         raise RuntimeError(f"Secret backend plugin {plugin_id!r} did not return a SecretBackend instance")
+    # Enforce global secrets.allow_lookup kill-switch even on third-party plugins
+    if not allow_lookup:
+        instance.supports_lookup = False
     return instance
+
+
+def describe_secret_backend(cfg: Dict[str, Any], *, forbidden_repo_dir: Optional[str] = None) -> str:
+    """Return non-secret status summary WITHOUT executing third-party entry-point `.load()` code."""
+    validate_secret_backend_config(cfg)
+    scfg = cfg.get("secrets") or {}
+    bname = normalize_backend_name(cfg)
+    allow_lookup = bool(scfg.get("allow_lookup", False))
+    if bname.startswith("plugin:"):
+        pid = bname[len("plugin:") :]
+        matches = _find_entrypoint_matches(pid)
+        mode = "read/write" if allow_lookup else "write-only"
+        if not matches:
+            return f"backend={bname} (NOT installed, {mode})"
+        if len(matches) > 1:
+            return f"backend={bname} (ERROR: {len(matches)} ambiguous entry points)"
+        ep = matches[0]
+        return f"backend={bname} (entry_point={ep.value}, {mode})"
+    return create_secret_backend(cfg, forbidden_repo_dir=forbidden_repo_dir).health_summary()
 
 
 def create_secret_backend(cfg: Dict[str, Any], *, forbidden_repo_dir: Optional[str] = None) -> SecretBackend:
@@ -813,17 +947,41 @@ def create_secret_backend(cfg: Dict[str, Any], *, forbidden_repo_dir: Optional[s
             timeout=float(cc.get("timeout_seconds", 30)),
         )
     if bname.startswith("plugin:"):
-        return _load_entrypoint_plugin(bname[len("plugin:") :], cfg, forbidden_repo_dir)
+        return _load_entrypoint_plugin(bname[len("plugin:") :], cfg, forbidden_repo_dir, allow_lookup=allow_lookup)
     raise ValueError(f"Unsupported secrets.backend: {bname!r}")
 
 
-def export_local_vault_to_bitwarden_json(vault_path: str, dest_path: str, folder_name: str = "Kanzetl Imported") -> Tuple[int, str]:
+def export_local_vault_to_bitwarden_json(
+    vault_path: str,
+    dest_path: str,
+    folder_name: str = "Kanzetl Imported",
+    *,
+    forbidden_repo_dir: Optional[str] = None,
+) -> Tuple[int, str]:
     """Export an existing local kanzetl secrets_vault.json into a chmod-600 Bitwarden JSON import file."""
-    vault = SecretVault(vault_path)
+    if not _SAFE_FOLDER_RE.match(folder_name):
+        raise ValueError(f"Invalid Bitwarden folder name: {folder_name!r}")
+    vault = SecretVault(vault_path, forbidden_repo_dir=forbidden_repo_dir)
     dest = os.path.abspath(os.path.expanduser(dest_path))
     if os.path.islink(dest):
         raise RuntimeError(f"Refusing to overwrite symlinked export destination: {dest}")
-    ensure_private_dir(os.path.dirname(dest), mode=0o700)
+    parent_raw = os.path.dirname(dest)
+    if os.path.islink(parent_raw):
+        raise RuntimeError(f"Refusing symlinked export parent directory: {parent_raw}")
+
+    real_dest = os.path.realpath(dest)
+    if forbidden_repo_dir:
+        real_repo = os.path.realpath(os.path.abspath(os.path.expanduser(forbidden_repo_dir)))
+        if real_dest == real_repo or real_dest.startswith(real_repo + os.sep):
+            raise RuntimeError(f"Refusing to export plaintext secrets inside archive repo: {dest}")
+    if _is_inside_git_repo(dest) or _is_inside_git_repo(real_dest):
+        raise RuntimeError(f"Refusing to export plaintext secrets inside a Git working tree: {dest}")
+
+    # Create missing parent dirs privately without mutating permissions of existing shared dirs like $HOME or /tmp
+    if not os.path.exists(parent_raw):
+        os.makedirs(parent_raw, mode=0o700, exist_ok=True)
+    elif not os.path.isdir(parent_raw):
+        raise RuntimeError(f"Export parent path is not a directory: {parent_raw}")
 
     folder_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"kanzetl:bitwarden-folder:{folder_name}"))
     items: List[Dict[str, Any]] = []

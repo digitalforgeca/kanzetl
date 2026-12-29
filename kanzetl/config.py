@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import fcntl
 import json
+import math
 import os
 import re
 from typing import Any, Dict, List, Tuple
@@ -110,11 +111,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "harnesses": {
         "agy": {
-            "enabled": True,
+            "enabled": False,
             "base_dir": "~/.gemini/antigravity-cli",
             "clean_orphans": True,
             "clean_legacy_pb_duplicates": True,
-            "delete_workers": 1,
         },
         "claude": {
             "enabled": False,
@@ -128,6 +128,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "protection": {
         "protect_pinned_and_starred": True,
         "protected_ids": [],
+        "protected_id_prefixes": [],
         "protected_title_patterns": [],
     },
     "automated_prefixes": [
@@ -248,10 +249,17 @@ def validate_config_floors(cfg: Dict[str, Any]) -> None:
             val = get_by_dotpath(cfg, dotpath)
         except KeyError:
             continue
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and val < floor:
-            raise ValueError(f"Config key {dotpath} must be >= {floor} (got {val})")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if not math.isfinite(float(val)):
+                raise ValueError(f"Config key {dotpath} must be a finite number (got {val!r})")
+            if val < floor:
+                raise ValueError(f"Config key {dotpath} must be >= {floor} (got {val})")
     rcfg = cfg.get("resources") or {}
-    if float(rcfg.get("hard_rss_mb", 384)) < float(rcfg.get("soft_rss_mb", 256)):
+    soft_rss = float(rcfg.get("soft_rss_mb", 256))
+    hard_rss = float(rcfg.get("hard_rss_mb", 384))
+    if not (math.isfinite(soft_rss) and math.isfinite(hard_rss)):
+        raise ValueError("resources.soft_rss_mb and hard_rss_mb must be finite numbers")
+    if hard_rss < soft_rss:
         raise ValueError("resources.hard_rss_mb must be >= resources.soft_rss_mb")
     validate_config_security(cfg)
 
@@ -283,7 +291,14 @@ def load_config(path: str | None = None) -> Tuple[Dict[str, Any], str]:
 def save_config(cfg: Dict[str, Any], path: str | None = None) -> str:
     validate_config_floors(cfg)
     cfg_path = resolve_config_path(path)
-    parent = ensure_private_dir(os.path.dirname(os.path.abspath(cfg_path)), mode=0o700)
+    parent = os.path.dirname(os.path.abspath(cfg_path))
+    if os.path.islink(parent):
+        raise ValueError(f"Refusing symlinked config directory: {parent}")
+    # Only enforce 0700 on our own default config dir or newly created dirs (never fchmod /tmp or $HOME!)
+    if not os.path.exists(parent) or os.path.realpath(parent) == os.path.realpath(DEFAULT_CONFIG_DIR):
+        parent = ensure_private_dir(parent, mode=0o700)
+    elif not os.path.isdir(parent):
+        raise ValueError(f"Config parent path is not a directory: {parent}")
     lock_path = os.path.join(parent, os.path.basename(cfg_path) + ".lock")
     lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
     locked = False
@@ -292,7 +307,13 @@ def save_config(cfg: Dict[str, Any], path: str | None = None) -> str:
         if not bounded_flock(lfd, timeout=10.0):
             raise RuntimeError(f"Timed out waiting for config lock: {lock_path}")
         locked = True
-        atomic_write_text(cfg_path, json.dumps(cfg, indent=2) + "\n", mode=0o600, fsync=True, fsync_dir=True)
+        atomic_write_text(
+            cfg_path,
+            json.dumps(cfg, indent=2, allow_nan=False) + "\n",
+            mode=0o600,
+            fsync=True,
+            fsync_dir=True,
+        )
     finally:
         if locked:
             try:
@@ -305,6 +326,8 @@ def save_config(cfg: Dict[str, Any], path: str | None = None) -> str:
 
 def parse_typed_value(raw: str, current_val: Any) -> Any:
     """Coerce CLI string input to match the schema type of an existing config key."""
+    if isinstance(current_val, dict):
+        raise ValueError("Cannot overwrite a config section object directly; specify a leaf key (e.g. section.key)")
     low = raw.strip().lower()
     if isinstance(current_val, bool):
         if low in ("true", "1", "yes", "on"):
@@ -315,7 +338,10 @@ def parse_typed_value(raw: str, current_val: Any) -> Any:
     if isinstance(current_val, int):
         return int(raw)
     if isinstance(current_val, float):
-        return float(raw)
+        v = float(raw)
+        if not math.isfinite(v):
+            raise ValueError(f"Expected finite float, got {raw!r}")
+        return v
     if isinstance(current_val, list):
         if raw.strip().startswith("["):
             parsed = json.loads(raw)

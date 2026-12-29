@@ -493,9 +493,15 @@ def _build_session_start_notices(
                 s_cull = int(state.get("culled_total", 0))
                 s_freed = int(state.get("freed_bytes", 0))
                 s_sec = int(state.get("new_secrets", 0))
+                s_red = int(state.get("redacted_secrets", 0))
                 trig = str(state.get("last_trigger_reason") or "")
                 if s_arch > 0 or s_cull > 0 or s_freed > 0:
-                    sec_note = f", {s_sec} secret(s) vaulted" if s_sec > 0 else ""
+                    if s_sec > 0:
+                        sec_note = f", {s_sec} secret(s) vaulted"
+                    elif s_red > 0:
+                        sec_note = f", {s_red} secret(s) redacted"
+                    else:
+                        sec_note = ""
                     trig_note = " (low-disk trigger)" if "disk" in trig else ""
                     human_banner = (
                         f"> **Kanzetl{trig_note}**: Archived {s_arch} session(s), removed {s_cull} locally "
@@ -507,9 +513,13 @@ def _build_session_start_notices(
                 prev_hash = str(state.get("notified_error_hash") or "")
                 prev_ts = float(state.get("notified_error_ts") or 0.0)
                 if err_hash != prev_hash or (now - prev_ts >= 86400.0):
+                    safe_log = _sanitize_status_str(
+                        os.path.join(os.path.expanduser(cfg.get("state_dir", "~/.config/kanzetl/state")), "kanzetl.log"),
+                        120,
+                    )
                     human_banner = (
                         f"> **Kanzetl sync failed**: {last_err_clean[:120]}. "
-                        f"Run `kanzetl status` or inspect `~/.config/kanzetl/state/kanzetl.log`."
+                        f"Run `kanzetl status` or inspect `{safe_log}`."
                     )
                     updates["notified_run_id"] = run_id
                     updates["notified_error_hash"] = err_hash
@@ -587,6 +597,9 @@ def handle_hook_fast(
         disk = _probe_disk_fast(cfg)
 
         if hook_event == "SessionStart":
+            # Only harnesses that render SessionStart output should consume one-time notification banners
+            if harness not in ("agy", "claude"):
+                return _emit(harness, hook_event, None)
             state = _read_json_safe(last_run_path)
             summary = _read_json_safe(summary_path)
             agent_msg, human_banner, updates = _build_session_start_notices(

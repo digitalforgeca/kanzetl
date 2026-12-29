@@ -61,12 +61,16 @@ def _build_hook_command(bin_path: str, harness: str, cfg_path: Optional[str] = N
     return f"{shlex.quote(bin_path)} --config {shlex.quote(cpath)} hook {harness}"
 
 
-def render_memory_agnostic_rule(cfg: Dict[str, Any], bin_path: str) -> str:
+def render_memory_agnostic_rule(cfg: Dict[str, Any], bin_path: str, cfg_path: Optional[str] = None) -> str:
     arch = cfg["archive"]
     github_repo = _sanitize_rule_field(arch["github_repo"], 140)
     repo_url_str = f"`https://github.com/{github_repo}`" if github_repo else "`(unconfigured — run: kanzetl init --repo <owner>/<private-repo>)`"
     local_repo = _sanitize_rule_field(os.path.expanduser(arch["local_repo"]), 260)
     quoted_bin = _sanitize_rule_field(shlex.quote(bin_path), 260)
+    display_cfg = _sanitize_rule_field(
+        cfg_path if cfg_path and os.path.realpath(os.path.expanduser(cfg_path)) != os.path.realpath(DEFAULT_CONFIG_PATH) else "~/.config/kanzetl/config.json",
+        260,
+    )
     bname = _sanitize_rule_field(normalize_backend_name(cfg), 64)
     allow_lookup = bool((cfg.get("secrets") or {}).get("allow_lookup", False))
 
@@ -89,12 +93,12 @@ def render_memory_agnostic_rule(cfg: Dict[str, Any], bin_path: str) -> str:
 
     return f"""# kanzetl Cold-Storage Context Index
 
-Idle coding sessions (retention and schedules live in `~/.config/kanzetl/config.json`; live status is injected via `<kanzetl-status>`) are automatically archived to private GitHub cold storage and removed locally by **`kanzetl`** when your harness is idle.
+Idle coding sessions (retention and schedules live in `{display_cfg}`; live status is injected via `<kanzetl-status>`) are automatically archived to private GitHub cold storage and removed locally by **`kanzetl`** when your harness is idle.
 
 - **Private GitHub Repo**: {repo_url_str}
 - **Local Clone & Index**: `{local_repo}/INDEX.md` and `{local_repo}/index.json`
 {secrets_bullet}
-- **Config**: `~/.config/kanzetl/config.json` (`{quoted_bin} config show` / `{quoted_bin} config set ...`)
+- **Config**: `{display_cfg}` (`{quoted_bin} config show` / `{quoted_bin} config set ...`)
 
 ## Retrieving Cold Context
 When historical decisions, plans, or walkthroughs are not present in your active memory system (Sulcus, mem0, Supermemory, Honcho, etc.) or current workspace:
@@ -173,7 +177,7 @@ def install_agy(
         json.dumps(
             {
                 "name": "kanzetl",
-                "version": "1.4.0",
+                "version": "1.4.1",
                 "description": "Harness-agnostic, memory-agnostic cold-storage archiver and indexed context retriever backed by private GitHub with optional pluggable secret backends.",
                 "author": "digitalforgeca",
             },
@@ -196,7 +200,7 @@ def install_agy(
 
     _atomic_write_preserve_mode(
         os.path.join(plug_root, "rules", "AGENTS.md"),
-        render_memory_agnostic_rule(cfg, bin_path),
+        render_memory_agnostic_rule(cfg, bin_path, cfg_path=cfg_path),
     )
 
     skill_md = f"""---
@@ -215,9 +219,9 @@ description: >-
 ## Common Commands
 - **Search cold storage**: `{quoted_bin} query "<topic>" [--project <repo>] [--harness agy|claude|codex] [--artifacts-only] [--limit 10] [--json] [--sync]`
 - **Check status, pressure & disk headroom**: `{quoted_bin} status`
-- **Dry-run archive/cull**: `timeout 90 {quoted_bin} sync --dry-run`
-- **Run sync now**: `timeout 600 {quoted_bin} sync`
-- **Rebuild & enrich index**: `timeout 90 {quoted_bin} rebuild-index [--prune-noise] [--push]`
+- **Dry-run archive/cull**: `{quoted_bin} sync --dry-run`
+- **Run sync now**: `{quoted_bin} sync`
+- **Rebuild & enrich index**: `{quoted_bin} rebuild-index [--prune-noise] [--push]`
 - **View/edit config**: `{quoted_bin} config show` / `{quoted_bin} config set retention_days.human 14`
 - **Protect a topic/ID**: `{quoted_bin} config protect --add-pattern "<title>"`
 - **Check secret backend status**: `{quoted_bin} vault status`
@@ -317,7 +321,7 @@ def install_claude(
     _atomic_write_preserve_mode(settings_path, json.dumps(settings, indent=2) + "\n")
 
     claude_md = os.path.join(cdir, "CLAUDE.md")
-    upsert_fenced_block(claude_md, render_memory_agnostic_rule(cfg, bin_path))
+    upsert_fenced_block(claude_md, render_memory_agnostic_rule(cfg, bin_path, cfg_path=cfg_path))
     return {"harness": "claude", "settings": settings_path, "instructions": claude_md}
 
 
@@ -355,7 +359,7 @@ def install_codex(
     _atomic_write_preserve_mode(hooks_path, json.dumps(hooks_doc, indent=2) + "\n")
 
     agents_md = os.path.join(cdir, "AGENTS.md")
-    upsert_fenced_block(agents_md, render_memory_agnostic_rule(cfg, bin_path))
+    upsert_fenced_block(agents_md, render_memory_agnostic_rule(cfg, bin_path, cfg_path=cfg_path))
     return {"harness": "codex", "hooks": hooks_path, "instructions": agents_md}
 
 

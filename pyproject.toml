@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kanzetl"
-version = "1.4.0"
+version = "1.4.1"
 description = "Zero-dependency Git cold-storage archiver with pluggable secret backends for AI coding harnesses (Antigravity, Claude Code, Codex)"
 readme = "README.md"
 license = {text = "MIT"}
@@ -26,6 +26,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: System :: Archiving",
   "Topic :: Utilities",
 ]
@@ -37,7 +38,7 @@ Repository = "https://github.com/digitalforgeca/kanzetl"
 Issues = "https://github.com/digitalforgeca/kanzetl/issues"
 
 [project.scripts]
-kanzetl = "kanzetl.cli:main"
+kanzetl = "kanzetl.entrypoint:main"
 
 [tool.setuptools.packages.find]
 include = ["kanzetl*"]
