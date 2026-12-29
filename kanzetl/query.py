@@ -166,7 +166,7 @@ def _stream_git_grep(
 
 def query_archive(
     repo_dir: str,
-    github_repo: str,
+    github_repo: str = "",
     query: str = "",
     project: Optional[str] = None,
     harness: Optional[str] = None,
@@ -174,6 +174,8 @@ def query_archive(
     sync: bool = False,
     limit: int = 10,
     lock_path: Optional[str] = None,
+    remote_url: Optional[str] = None,
+    branch: str = "main",
 ) -> Dict[str, Any]:
     """Search archived sessions by filtered metadata (Map), then bounded streaming git grep (Territory)."""
     repo_dir = os.path.abspath(os.path.expanduser(repo_dir))
@@ -183,12 +185,12 @@ def query_archive(
             lk = ExclusiveLock(lock_path)
             if lk.try_acquire():
                 try:
-                    ensure_repo_ready(repo_dir, github_repo, pull=True)
+                    ensure_repo_ready(repo_dir, github_repo, pull=True, remote_url=remote_url, branch=branch)
                     pulled = True
                 finally:
                     lk.release()
         else:
-            ensure_repo_ready(repo_dir, github_repo, pull=True)
+            ensure_repo_ready(repo_dir, github_repo, pull=True, remote_url=remote_url, branch=branch)
             pulled = True
 
     sessions, stats = load_index(repo_dir)

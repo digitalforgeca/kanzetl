@@ -9,6 +9,7 @@ import math
 import os
 import re
 from typing import Any, Dict, List, Tuple
+from urllib.parse import urlsplit
 
 from .process_safety import atomic_write_text, bounded_flock, ensure_private_dir
 
@@ -17,10 +18,16 @@ DEFAULT_CONFIG_PATH = os.path.join(DEFAULT_CONFIG_DIR, "config.json")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 _GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+_SCP_REMOTE_RE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9][A-Za-z0-9._-]{0,252}:[A-Za-z0-9._/@~-]{1,256}$")
+_SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_WELL_KNOWN_WEB_HOSTS = frozenset({"github.com", "gitlab.com", "codeberg.org", "bitbucket.org", "git.sr.ht"})
 
 # Trust-root config keys cannot be silently pivoted via `kanzetl config set` without --allow-trust-root
 TRUST_ROOT_KEYS = frozenset(
     {
+        "archive.remote_url",
+        "archive.branch",
         "archive.github_repo",
         "archive.local_repo",
         "archive.pointer_file",
@@ -42,6 +49,8 @@ TRUST_ROOT_KEYS = frozenset(
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": True,
     "archive": {
+        "remote_url": "",
+        "branch": "main",
         "github_repo": "",
         "local_repo": "~/.local/share/kanzetl/archive-repo",
         "pointer_file": "~/.config/kanzetl/ARCHIVE_POINTER.md",
@@ -196,17 +205,199 @@ def _is_within_or_equal(child: str, parent: str) -> bool:
     return c == p or c.startswith(p + os.sep)
 
 
+def validate_branch_name(branch: Any) -> str:
+    """Validate Git branch name strictly (blocks leading '-', '..', '//', '@{', '.lock', control chars)."""
+    if not isinstance(branch, str) or not branch.strip():
+        raise ValueError("archive.branch must be a non-empty string")
+    b = branch.strip()
+    if (
+        not _SAFE_BRANCH_RE.match(b)
+        or ".." in b
+        or "//" in b
+        or "@{" in b
+        or b.endswith("/")
+        or b.endswith(".lock")
+        or b.endswith(".")
+    ):
+        raise ValueError(f"Invalid archive.branch name: {branch!r}")
+    return b
+
+
+def validate_remote_url(raw: Any) -> str:
+    """Strictly validate Git remote URLs for any service (SSH, SCP, HTTPS without creds, or local bare path)."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("archive.remote_url must be a non-empty string")
+    url = raw.strip()
+    if any(ch in url for ch in ("\x00", "\n", "\r", "\t", " ")):
+        raise ValueError("archive.remote_url contains forbidden whitespace or control characters")
+    if url.startswith("-"):
+        raise ValueError("archive.remote_url must not start with '-'")
+    low = url.lower()
+    if low.startswith(("ext::", "fd::", "http://", "git://", "ftp://", "ftps://")):
+        raise ValueError(
+            f"Unsupported or insecure Git remote protocol in {url!r} "
+            f"(use ssh://, user@host:path, https://, or a local bare repo path)"
+        )
+
+    if "://" in url:
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        if scheme == "https":
+            if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                raise ValueError(
+                    "Refusing embedded credentials in https:// remote_url; use a Git credential helper instead"
+                )
+            host = parsed.hostname or ""
+            if not _SAFE_HOST_RE.match(host):
+                raise ValueError(f"Invalid hostname in archive.remote_url: {host!r}")
+            try:
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"Invalid port in archive.remote_url: {url!r}") from exc
+            if port is not None and not (1 <= port <= 65535):
+                raise ValueError(f"Invalid port in archive.remote_url: {port}")
+            if not parsed.path or parsed.path == "/" or ".." in parsed.path.split("/"):
+                raise ValueError(f"Invalid repository path in archive.remote_url: {url!r}")
+            if parsed.query or parsed.fragment:
+                raise ValueError(f"Query/fragment not permitted in archive.remote_url: {url!r}")
+            return url
+        if scheme == "ssh":
+            if parsed.password is not None:
+                raise ValueError("Refusing embedded password in ssh:// remote_url; use SSH keys")
+            host = parsed.hostname or ""
+            if not _SAFE_HOST_RE.match(host):
+                raise ValueError(f"Invalid hostname in archive.remote_url: {host!r}")
+            try:
+                port = parsed.port
+            except ValueError as exc:
+                raise ValueError(f"Invalid port in archive.remote_url: {url!r}") from exc
+            if port is not None and not (1 <= port <= 65535):
+                raise ValueError(f"Invalid port in archive.remote_url: {port}")
+            if not parsed.path or parsed.path == "/" or ".." in parsed.path.split("/"):
+                raise ValueError(f"Invalid repository path in archive.remote_url: {url!r}")
+            if parsed.query or parsed.fragment:
+                raise ValueError(f"Query/fragment not permitted in archive.remote_url: {url!r}")
+            return url
+        if scheme == "file":
+            if parsed.netloc not in ("", "localhost") or not parsed.path or ".." in parsed.path.split("/"):
+                raise ValueError(f"Invalid file:// archive.remote_url: {url!r}")
+            local_p = os.path.realpath(os.path.abspath(parsed.path))
+            home_real = os.path.realpath(os.path.expanduser("~"))
+            ssh_real = os.path.realpath(os.path.expanduser("~/.ssh"))
+            if local_p in ("/", home_real, ssh_real) or _is_within_or_equal(local_p, ssh_real):
+                raise ValueError(f"archive.remote_url cannot point to sensitive root: {local_p}")
+            return url
+        raise ValueError(f"Unsupported URL scheme {scheme!r} in archive.remote_url")
+
+    # SCP-style SSH: git@gitlab.com:owner/repo.git (or custom SSH host alias like git@mybox:archive.git)
+    if _SCP_REMOTE_RE.match(url):
+        _, rpath = url.split(":", 1)
+        if not rpath or ".." in rpath.split("/"):
+            raise ValueError(f"Invalid repository path in SCP remote_url: {url!r}")
+        return url
+
+    # Local bare repository path (/path/to/archive.git or ~/path/to/archive.git)
+    if url.startswith(("/", "~")):
+        expanded = os.path.abspath(os.path.expanduser(url))
+        if ".." in url.split("/"):
+            raise ValueError(f"Path traversal rejected in archive.remote_url: {url!r}")
+        real_p = os.path.realpath(expanded)
+        home_real = os.path.realpath(os.path.expanduser("~"))
+        ssh_real = os.path.realpath(os.path.expanduser("~/.ssh"))
+        if real_p in ("/", home_real, ssh_real) or _is_within_or_equal(real_p, ssh_real):
+            raise ValueError(f"archive.remote_url cannot point to sensitive root: {real_p}")
+        return url
+
+    raise ValueError(
+        f"Invalid archive.remote_url {url!r}; pass owner/repo (GitHub shorthand), "
+        f"git@<host>:<path>.git, ssh://..., https://..., or a local bare repo path"
+    )
+
+
+def normalize_remote_input(raw: str) -> Tuple[str, str]:
+    """Normalize CLI `--repo` input into `(remote_url, github_repo_shorthand)`.
+
+    Accepts GitHub shorthand (`owner/repo`), SCP SSH (`git@gitlab.com:owner/repo.git`),
+    `ssh://...`, `https://...`, `file://...`, or a local bare repo path.
+    """
+    val = str(raw or "").strip()
+    if not val:
+        raise ValueError("Repository target cannot be empty")
+    if (
+        "://" not in val
+        and "@" not in val
+        and ":" not in val
+        and not val.startswith(("/", "~", "."))
+        and _GITHUB_REPO_RE.match(val)
+        and ".." not in val
+    ):
+        return f"git@github.com:{val}.git", val
+    validated = validate_remote_url(val)
+    # Extract GitHub shorthand only if explicitly pointing at github.com
+    gh_short = ""
+    if validated.startswith("git@github.com:"):
+        cand = validated[len("git@github.com:") :]
+        if cand.endswith(".git"):
+            cand = cand[:-4]
+        if _GITHUB_REPO_RE.match(cand) and ".." not in cand:
+            gh_short = cand
+    elif validated.startswith("https://github.com/"):
+        cand = validated[len("https://github.com/") :].rstrip("/")
+        if cand.endswith(".git"):
+            cand = cand[:-4]
+        if _GITHUB_REPO_RE.match(cand) and ".." not in cand:
+            gh_short = cand
+    return validated, gh_short
+
+
+def format_remote_display(remote_url: str, github_repo: str = "") -> str:
+    """Return a clean human-readable link or remote URL for Markdown/status output."""
+    url = (remote_url or "").strip()
+    if not url and github_repo:
+        return f"https://github.com/{github_repo.strip()}"
+    if not url:
+        return ""
+    if _SCP_REMOTE_RE.match(url):
+        user_host, rpath = url.split(":", 1)
+        host = user_host.split("@", 1)[1].lower()
+        clean_path = rpath[:-4] if rpath.endswith(".git") else rpath
+        if host in _WELL_KNOWN_WEB_HOSTS:
+            return f"https://{host}/{clean_path.lstrip('/')}"
+        return url
+    if url.startswith("https://"):
+        return url[:-4] if url.endswith(".git") else url
+    return url
+
+
+def resolve_archive_remote(cfg: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Resolve effective `(remote_url, display_url, branch)` from config (100% backward compatible)."""
+    arch = cfg.get("archive") or {}
+    branch = str(arch.get("branch") or "main").strip() or "main"
+    remote_url = str(arch.get("remote_url") or "").strip()
+    gh = str(arch.get("github_repo") or "").strip()
+    if not remote_url and gh:
+        remote_url = f"git@github.com:{gh}.git"
+    display = format_remote_display(remote_url, gh)
+    return remote_url, display, branch
+
+
 def validate_config_security(cfg: Dict[str, Any], require_remote: bool = False) -> None:
-    """Enforce path containment, GitHub repo format, and strict vault/repo isolation."""
+    """Enforce path containment, Git remote/branch format, and strict vault/repo isolation."""
     arch = cfg.get("archive") or {}
     gh = str(arch.get("github_repo") or "").strip()
+    remote_url = str(arch.get("remote_url") or "").strip()
+    branch = arch.get("branch", "main")
+    validate_branch_name(branch)
+
     if gh:
         if not _GITHUB_REPO_RE.match(gh) or ".." in gh:
             raise ValueError(f"Invalid archive.github_repo format: {gh!r}")
-    elif require_remote:
+    if remote_url:
+        validate_remote_url(remote_url)
+    elif not gh and require_remote:
         raise ValueError(
-            "archive.github_repo is not configured yet. "
-            "Run: kanzetl init --repo <owner>/<private-repo>"
+            "No Git archive remote configured yet. "
+            "Run: kanzetl init --repo <git-url-or-owner/repo>"
         )
 
     repo_real = _validate_safe_path_str("archive.local_repo", arch.get("local_repo"))
@@ -379,7 +570,7 @@ def set_by_dotpath(cfg: Dict[str, Any], dotpath: str, raw_value: str) -> Any:
     cur[leaf] = coerced
     try:
         validate_config_floors(cfg)
-        if dotpath == "archive.github_repo":
+        if dotpath in ("archive.github_repo", "archive.remote_url"):
             validate_config_security(cfg, require_remote=True)
     except ValueError:
         cur[leaf] = prev

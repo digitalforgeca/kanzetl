@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kanzetl"
-version = "1.4.1"
-description = "Zero-dependency Git cold-storage archiver with pluggable secret backends for AI coding harnesses (Antigravity, Claude Code, Codex)"
+version = "1.5.0"
+description = "Zero-dependency Git cold-storage archiver (any Git host/transport) with pluggable secret backends for AI coding harnesses (Antigravity, Claude Code, Codex)"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.9"

@@ -16,6 +16,8 @@ from .config import (
     add_unique,
     get_by_dotpath,
     load_config,
+    normalize_remote_input,
+    resolve_archive_remote,
     save_config,
     set_by_dotpath,
     validate_config_security,
@@ -118,10 +120,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     dcfg = cfg.get("disk_pressure") or {}
     rcfg = cfg.get("resources") or {}
 
-    gh_repo = cfg["archive"]["github_repo"] or "(not configured — run: kanzetl init --repo <owner>/<private-repo>)"
+    remote_url, display_url, branch = resolve_archive_remote(cfg)
+    remote_disp = (
+        f"{display_url or remote_url} (branch={branch})"
+        if remote_url
+        else "(not configured — run: kanzetl init --repo <git-url-or-owner/repo>)"
+    )
     print(f"=== kanzetl v{__version__} ===")
     print(f"Config      : {cfg_path} (enabled={cfg.get('enabled')})")
-    print(f"GitHub Repo : {gh_repo} -> {repo_dir}")
+    print(f"Git Remote  : {remote_disp} -> {repo_dir}")
     print(f"Retention   : {cfg['retention_days']} (low-disk: {dcfg.get('low_space_retention_days')})")
     print(
         f"Bg Budgets  : max_seconds={sched.get('background_max_seconds', 90)}s, "
@@ -153,7 +160,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     # Process lock & repo health
     lock_info = ExclusiveLock(os.path.join(state_dir, "kanzetl.lock")).inspect()
-    rhealth = inspect_repo_health(repo_dir)
+    rhealth = inspect_repo_health(repo_dir, branch=branch)
     lock_str = (
         f"LOCKED(pid={lock_info['pid']}, alive={lock_info['alive']}, age={lock_info['age_sec']}s)"
         if lock_info["locked"]
@@ -452,11 +459,12 @@ def cmd_query(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"Query sync error: {exc}", file=sys.stderr)
             return 2
+    remote_url, _, branch = resolve_archive_remote(cfg)
     state_dir = os.path.expanduser(cfg.get("state_dir", "~/.config/kanzetl/state"))
     lock_path = os.path.join(state_dir, "kanzetl.lock")
     res = query_archive(
         repo_dir=cfg["archive"]["local_repo"],
-        github_repo=cfg["archive"]["github_repo"],
+        github_repo=cfg["archive"].get("github_repo", ""),
         query=" ".join(args.terms).strip(),
         project=args.project,
         harness=args.harness,
@@ -464,6 +472,8 @@ def cmd_query(args: argparse.Namespace) -> int:
         sync=args.sync,
         limit=args.limit,
         lock_path=lock_path,
+        remote_url=remote_url,
+        branch=branch,
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -476,7 +486,8 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
     cfg, _ = load_config(args.config)
     validate_config_security(cfg, require_remote=bool(args.push or not args.no_pull))
     repo_dir = os.path.expanduser(cfg["archive"]["local_repo"])
-    github_repo = cfg["archive"]["github_repo"]
+    github_repo = cfg["archive"].get("github_repo", "")
+    remote_url, display_url, branch = resolve_archive_remote(cfg)
     bname = normalize_backend_name(cfg)
     vault_path = os.path.expanduser(cfg["vault_path"])
     state_dir = os.path.expanduser(cfg.get("state_dir", "~/.config/kanzetl/state"))
@@ -485,9 +496,25 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
         print("Another kanzetl sync/index process is currently running; retry shortly.", file=sys.stderr)
         return 1
     try:
-        ensure_repo_ready(repo_dir, github_repo, pull=not args.no_pull, require_clean=False)
+        ensure_repo_ready(
+            repo_dir,
+            github_repo,
+            pull=not args.no_pull,
+            require_clean=False,
+            remote_url=remote_url,
+            branch=branch,
+        )
         sessions, stats, pruned = enrich_and_prune_index(repo_dir, cfg, prune_noise=args.prune_noise)
-        rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=bname)
+        rebuild_index_files(
+            repo_dir,
+            sessions,
+            stats,
+            github_repo,
+            state_dir=state_dir,
+            secret_backend=bname,
+            remote_url=remote_url,
+            branch=branch,
+        )
         write_pointer_file(
             cfg["archive"]["pointer_file"],
             repo_dir,
@@ -496,6 +523,8 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
             sessions,
             stats,
             secret_backend=bname,
+            remote_url=remote_url,
+            branch=branch,
         )
         print(f"Rebuilt index: {len(sessions)} entries ({len(pruned)} noise entries pruned).")
         if args.push:
@@ -504,25 +533,40 @@ def cmd_rebuild_index(args: argparse.Namespace) -> int:
                 if pruned
                 else "chore(index): rebuild enriched project/artifact cold-storage index"
             )
-            sha = commit_and_push_verified(repo_dir, msg, github_repo=github_repo, vault_path=vault_path)
-            print(f"Pushed & verified -> {github_repo}@{sha[:10]}")
+            sha = commit_and_push_verified(
+                repo_dir,
+                msg,
+                github_repo=github_repo,
+                vault_path=vault_path,
+                remote_url=remote_url,
+                branch=branch,
+            )
+            print(f"Pushed & verified -> {display_url or remote_url} ({branch}@{sha[:10]})")
         return 0
     finally:
         lock.release()
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    """First-run onboarding: configure private archive repo, secure dirs, and optional harness hooks."""
+    """First-run onboarding: configure any private Git remote (GitHub/GitLab/Codeberg/Forgejo/SSH/HTTPS/bare) & hooks."""
     cfg, cfg_path = load_config(args.config)
+    try:
+        new_remote_url, new_gh_short = normalize_remote_input(args.repo)
+    except ValueError as exc:
+        print(f"Init error: {exc}", file=sys.stderr)
+        return 2
+
     existed = os.path.isfile(cfg_path)
     if existed:
         # Prevent `kanzetl init` from silently pivoting trust roots on an already-initialized config
-        prev_repo = str((cfg.get("archive") or {}).get("github_repo") or "").strip()
+        prev_remote, _, prev_branch = resolve_archive_remote(cfg)
         prev_local = str((cfg.get("archive") or {}).get("local_repo") or "")
         prev_backend = normalize_backend_name(cfg)
         prev_store = list(((cfg.get("secrets") or {}).get("command") or {}).get("store") or [])
+        req_branch = (getattr(args, "branch", None) or "").strip()
         mutates_trust = (
-            (prev_repo and prev_repo != args.repo)
+            (prev_remote and prev_remote != new_remote_url)
+            or (req_branch and req_branch != prev_branch)
             or (args.local_repo and os.path.expanduser(args.local_repo) != os.path.expanduser(prev_local))
             or (getattr(args, "secrets_backend", None) and args.secrets_backend != prev_backend)
             or (getattr(args, "command_store", None) and list(args.command_store) != prev_store)
@@ -535,7 +579,10 @@ def cmd_init(args: argparse.Namespace) -> int:
             return 2
 
     try:
-        set_by_dotpath(cfg, "archive.github_repo", args.repo)
+        cfg["archive"]["remote_url"] = new_remote_url
+        cfg["archive"]["github_repo"] = new_gh_short
+        if getattr(args, "branch", None):
+            set_by_dotpath(cfg, "archive.branch", args.branch)
         if args.local_repo:
             set_by_dotpath(cfg, "archive.local_repo", args.local_repo)
         if getattr(args, "command_store", None):
@@ -550,13 +597,16 @@ def cmd_init(args: argparse.Namespace) -> int:
         return 2
 
     bname = normalize_backend_name(cfg)
+    remote_url, display_url, branch = resolve_archive_remote(cfg)
     if bname == "local_file":
         ensure_private_dir(os.path.dirname(os.path.expanduser(cfg["vault_path"])), mode=0o700)
     ensure_private_dir(os.path.expanduser(cfg["state_dir"]), mode=0o700)
     save_config(cfg, cfg_path)
     _refresh_installed_rules_if_present(cfg, cfg_path)
     print(f"Initialized kanzetl config: {cfg_path}")
-    print(f"  Private archive repo : {cfg['archive']['github_repo']}")
+    print(f"  Private Git remote   : {remote_url} (branch={branch})")
+    if display_url and display_url != remote_url:
+        print(f"  Web URL              : {display_url}")
     print(f"  Local archive clone  : {os.path.expanduser(cfg['archive']['local_repo'])}")
     print(f"  Secrets backend      : {bname} ({'redact-only; zero local secret storage' if bname == 'none' else 'opt-in secret backend'})")
 
@@ -594,8 +644,15 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     print("\nNext steps:")
     step = 1
-    print(f"  {step}. Ensure private GitHub repo exists (with SSH key & github.com in ~/.ssh/known_hosts):")
-    print(f"       gh repo create {cfg['archive']['github_repo']} --private")
+    if new_gh_short and not remote_url.startswith("https://"):
+        print(f"  {step}. Ensure private GitHub repo exists (with SSH key & github.com in ~/.ssh/known_hosts):")
+        print(f"       gh repo create {new_gh_short} --private")
+    elif remote_url.startswith("https://"):
+        print(f"  {step}. Ensure private repo exists at {remote_url} with a non-interactive Git credential helper (e.g. `gh auth setup-git` or OS keychain).")
+    elif remote_url.startswith(("/", "~", "file://")):
+        print(f"  {step}. Ensure bare Git repo exists at {remote_url} (e.g. `git init --bare -b {branch} {remote_url}`).")
+    else:
+        print(f"  {step}. Ensure private Git repo exists at {remote_url} (with SSH key & host key in ~/.ssh/known_hosts).")
     step += 1
     if not installed_any:
         print(f"  {step}. Wire your harness hooks: kanzetl install agy   # or claude | codex | all")
@@ -652,8 +709,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default=None, help="Path to config.json (default: ~/.config/kanzetl/config.json)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pinit = sub.add_parser("init", parents=[common], help="Initialize ~/.config/kanzetl/config.json for a private GitHub archive repo")
-    pinit.add_argument("--repo", required=True, help="Private GitHub repo in owner/repo format (e.g. alice/agent-archive)")
+    pinit = sub.add_parser("init", parents=[common], help="Initialize ~/.config/kanzetl/config.json for any private Git archive remote")
+    pinit.add_argument("--repo", required=True, help="Git remote URL (git@gitlab.com:u/r.git, https://codeberg.org/u/r.git, ssh://..., /path/to/bare.git) or GitHub owner/repo shorthand")
+    pinit.add_argument("--branch", default=None, help="Git archive branch name (default: main)")
     pinit.add_argument("--local-repo", help="Optional local clone directory (default: ~/.local/share/kanzetl/archive-repo)")
     pinit.add_argument(
         "--secrets-backend",

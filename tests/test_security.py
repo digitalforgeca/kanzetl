@@ -678,6 +678,117 @@ class TestTrustBoundariesAndInjection(unittest.TestCase):
             with self.assertRaises(ValueError):
                 config.set_by_dotpath(cfg, "resources.max_load_ratio", "inf")
 
+    def test_v150_git_service_transport_and_custom_branch_support(self) -> None:
+        # 1. Normalization & display across GitHub, GitLab, Codeberg, custom SSH port, HTTPS, and local bare repo
+        u_gh, s_gh = config.normalize_remote_input("alice/agent-archive")
+        self.assertEqual(u_gh, "git@github.com:alice/agent-archive.git")
+        self.assertEqual(s_gh, "alice/agent-archive")
+        self.assertEqual(config.format_remote_display(u_gh, s_gh), "https://github.com/alice/agent-archive")
+
+        u_gl, s_gl = config.normalize_remote_input("git@gitlab.com:team/sub/archive.git")
+        self.assertEqual(u_gl, "git@gitlab.com:team/sub/archive.git")
+        self.assertEqual(s_gl, "")
+        self.assertEqual(config.format_remote_display(u_gl), "https://gitlab.com/team/sub/archive")
+
+        u_cb, s_cb = config.normalize_remote_input("git@codeberg.org:alice/archive.git")
+        self.assertEqual(s_cb, "")
+        self.assertEqual(config.format_remote_display(u_cb), "https://codeberg.org/alice/archive")
+
+        u_ssh, _ = config.normalize_remote_input("ssh://git@git.example.com:2222/alice/archive.git")
+        self.assertEqual(u_ssh, "ssh://git@git.example.com:2222/alice/archive.git")
+
+        u_https, _ = config.normalize_remote_input("https://gitlab.com/alice/archive.git")
+        self.assertEqual(config.format_remote_display(u_https), "https://gitlab.com/alice/archive")
+
+        # 2. Strict security rejections on remote URLs and branches
+        for bad_url in (
+            "ext::sh -c id",
+            "fd::0",
+            "http://gitlab.com/alice/archive.git",
+            "git://github.com/alice/archive.git",
+            "https://user:secret@gitlab.com/alice/archive.git",
+            "https://ghp_token123@github.com/alice/archive.git",
+            "ssh://git:secret@git.example.com/alice/archive.git",
+            "https://gitlab.com/alice/archive.git?evil=1",
+            "https://gitlab.com/alice/../other.git",
+            "--upload-pack=evil",
+            "/",
+            "~/.ssh/keys.git",
+        ):
+            with self.assertRaises(ValueError, msg=f"Should reject unsafe remote URL: {bad_url!r}"):
+                config.validate_remote_url(bad_url)
+
+        for bad_br in ("-evil", "main..dev", "a//b", "refs.lock", "main@{1}", ""):
+            with self.assertRaises(ValueError, msg=f"Should reject unsafe branch: {bad_br!r}"):
+                config.validate_branch_name(bad_br)
+
+        # 3. End-to-end init + clone + commit + push + ls-remote verification on custom branch `archive`
+        with tempfile.TemporaryDirectory() as td:
+            bare = os.path.join(td, "nas_archive.git")
+            clone_dir = os.path.join(td, "local_clone")
+            cpath = os.path.join(td, "config.json")
+            subprocess.run(["git", "init", "--bare", bare], check=True, capture_output=True)
+
+            r_init = subprocess.run(
+                [
+                    sys.executable,
+                    CLI_BIN,
+                    "--config",
+                    cpath,
+                    "init",
+                    "--repo",
+                    bare,
+                    "--branch",
+                    "archive",
+                    "--local-repo",
+                    clone_dir,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            self.assertIn("branch=archive", r_init.stdout)
+
+            # Trust-root protection blocks mutating archive.remote_url and archive.branch without --allow-trust-root
+            for k, v in (("archive.remote_url", "git@gitlab.com:evil/repo.git"), ("archive.branch", "other")):
+                r_blk = subprocess.run(
+                    [sys.executable, CLI_BIN, "--config", cpath, "config", "set", k, v],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r_blk.returncode, 2)
+                self.assertIn("--allow-trust-root", r_blk.stderr)
+
+            cfg, _ = config.load_config(cpath)
+            remote_url, _, branch = config.resolve_archive_remote(cfg)
+            self.assertEqual(remote_url, bare)
+            self.assertEqual(branch, "archive")
+
+            git_store.ensure_repo_ready(clone_dir, pull=True, require_clean=True, remote_url=remote_url, branch=branch)
+            subprocess.run(["git", "-C", clone_dir, "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", clone_dir, "config", "user.name", "T"], check=True)
+            with open(os.path.join(clone_dir, "README.md"), "w", encoding="utf-8") as f:
+                f.write("# Custom Branch Archive\n")
+            sha = git_store.commit_and_push_verified(clone_dir, "init custom branch", remote_url=remote_url, branch=branch)
+            self.assertEqual(len(sha), 40)
+            self.assertEqual(git_store.has_unpushed_commits(clone_dir, branch=branch), 0)
+
+            # Origin URL verification blocks host hijack
+            with self.assertRaises(RuntimeError):
+                git_store._verify_origin_url(clone_dir, os.path.join(td, "different_bare.git"))
+
+            # `kanzetl status` prints resolved remote & custom branch cleanly
+            r_st = subprocess.run(
+                [sys.executable, CLI_BIN, "--config", cpath, "status"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            self.assertIn("branch=archive", r_st.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

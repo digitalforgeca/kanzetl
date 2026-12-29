@@ -14,6 +14,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .config import resolve_archive_remote
 from .git_store import (
     begin_repo_tx,
     clear_repo_tx,
@@ -302,6 +303,7 @@ def _run_sync_locked(
     sched = cfg.get("schedule") or {}
     repo_dir = os.path.expanduser(arch["local_repo"])
     github_repo = str(arch.get("github_repo") or "").strip()
+    remote_url, display_url, branch = resolve_archive_remote(cfg)
     pointer_path = os.path.expanduser(arch["pointer_file"])
     vault_path = os.path.expanduser(cfg["vault_path"])
     project_roots = list(cfg.get("project_roots") or ["~/dev"])
@@ -471,7 +473,7 @@ def _run_sync_locked(
         if recover_interrupted_tx(state_dir, repo_dir):
             print("  [recovery] Rolled back interrupted kanzetl transaction cleanly.")
 
-    unpushed_prior = has_unpushed_commits(repo_dir)
+    unpushed_prior = has_unpushed_commits(repo_dir, branch=branch)
     any_work = (
         unpushed_prior > 0
         or any(
@@ -610,12 +612,21 @@ def _run_sync_locked(
         )
         return 1
 
-    if not github_repo and not os.path.isdir(os.path.join(repo_dir, ".git")):
+    if not remote_url and not os.path.isdir(os.path.join(repo_dir, ".git")):
         raise ValueError(
-            "archive.github_repo is not configured yet. "
-            "Run: kanzetl init --repo <owner>/<private-repo>"
+            "No Git archive remote configured yet. "
+            "Run: kanzetl init --repo <git-url-or-owner/repo>"
         )
-    ensure_repo_ready(repo_dir, github_repo, pull=True, low_priority=background, require_clean=True, deadline=deadline)
+    ensure_repo_ready(
+        repo_dir,
+        github_repo,
+        pull=True,
+        low_priority=background,
+        require_clean=True,
+        deadline=deadline,
+        remote_url=remote_url,
+        branch=branch,
+    )
     sessions, stats = load_index(repo_dir)
     if phase0_freed:
         stats["totalReclaimedBytes"] = int(stats.get("totalReclaimedBytes", 0)) + phase0_freed
@@ -631,8 +642,10 @@ def _run_sync_locked(
             deadline=deadline,
             github_repo=github_repo,
             vault_path=vault_path,
+            remote_url=remote_url,
+            branch=branch,
         )
-        print(f"[recovery] Pushed {unpushed_prior} stranded local commit(s) -> origin/main@{last_sha[:10]}")
+        print(f"[recovery] Pushed {unpushed_prior} stranded local commit(s) -> origin/{branch}@{last_sha[:10]}")
 
     for hname, (adapter, eligible, _, extras) in discovered_by_harness.items():
         if _should_stop():
@@ -704,7 +717,14 @@ def _run_sync_locked(
                     vault.save()
                     if wrote_any_digest:
                         rebuild_index_files(
-                            repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=vault.name
+                            repo_dir,
+                            sessions,
+                            stats,
+                            github_repo,
+                            state_dir=state_dir,
+                            secret_backend=vault.name,
+                            remote_url=remote_url,
+                            branch=branch,
                         )
                         sha = commit_and_push_verified(
                             repo_dir,
@@ -713,6 +733,8 @@ def _run_sync_locked(
                             deadline=deadline,
                             github_repo=github_repo,
                             vault_path=vault_path,
+                            remote_url=remote_url,
+                            branch=branch,
                         )
                         clear_repo_tx(state_dir)
                         last_sha = sha
@@ -742,7 +764,16 @@ def _run_sync_locked(
             if not batch:
                 return
             vault.save()
-            rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=vault.name)
+            rebuild_index_files(
+                repo_dir,
+                sessions,
+                stats,
+                github_repo,
+                state_dir=state_dir,
+                secret_backend=vault.name,
+                remote_url=remote_url,
+                branch=branch,
+            )
             sha = commit_and_push_verified(
                 repo_dir,
                 f"archive({hname}-human-{bn}): {len(batch)} sessions",
@@ -750,13 +781,15 @@ def _run_sync_locked(
                 deadline=deadline,
                 github_repo=github_repo,
                 vault_path=vault_path,
+                remote_url=remote_url,
+                branch=branch,
             )
             clear_repo_tx(state_dir)
             tx_open = False
             last_sha = sha
             did_repo_work = True
             total_archived_humans += len(batch)
-            print(f"[{hname} human batch {bn}] Pushed & verified {len(batch)} sessions -> origin/main@{sha[:10]}")
+            print(f"[{hname} human batch {bn}] Pushed & verified {len(batch)} sessions -> origin/{branch}@{sha[:10]}")
             if not archive_only:
                 cnt, freed = adapter.cull_sessions(
                     batch, cfg, background=background, yield_ms=bg_yield_ms, deadline=deadline, should_stop=_should_stop_cull
@@ -868,7 +901,16 @@ def _run_sync_locked(
         ok_head, _ = _has_repo_git_headroom(cfg, extra_bytes=8 * 1024 * 1024)
         if ok_head:
             begin_repo_tx(state_dir, repo_dir)
-            rebuild_index_files(repo_dir, sessions, stats, github_repo, state_dir=state_dir, secret_backend=vault.name)
+            rebuild_index_files(
+                repo_dir,
+                sessions,
+                stats,
+                github_repo,
+                state_dir=state_dir,
+                secret_backend=vault.name,
+                remote_url=remote_url,
+                branch=branch,
+            )
             last_sha = commit_and_push_verified(
                 repo_dir,
                 "archive(index): refresh cold-storage index",
@@ -876,16 +918,34 @@ def _run_sync_locked(
                 deadline=deadline,
                 github_repo=github_repo,
                 vault_path=vault_path,
+                remote_url=remote_url,
+                branch=branch,
             )
             clear_repo_tx(state_dir)
             write_pointer_file(
-                pointer_path, repo_dir, github_repo, vault_path, sessions, stats, secret_backend=vault.name
+                pointer_path,
+                repo_dir,
+                github_repo,
+                vault_path,
+                sessions,
+                stats,
+                secret_backend=vault.name,
+                remote_url=remote_url,
+                branch=branch,
             )
     else:
         write_index_summary(state_dir, sessions, stats)
         if did_repo_work:
             write_pointer_file(
-                pointer_path, repo_dir, github_repo, vault_path, sessions, stats, secret_backend=vault.name
+                pointer_path,
+                repo_dir,
+                github_repo,
+                vault_path,
+                sessions,
+                stats,
+                secret_backend=vault.name,
+                remote_url=remote_url,
+                branch=branch,
             )
 
     disk_end = sample_disk_volumes(cfg)
@@ -950,9 +1010,10 @@ def _run_sync_locked(
     )
 
     budget_note = f" (paused: {pause_reason}; remainder queued)" if budget_hit else ""
+    remote_tag = display_url or remote_url or github_repo or "origin"
     print(
         f"=== DONE: humans_archived={total_archived_humans}, culled={total_culled}, "
         f"reclaimed={fmt_bytes(total_freed)}, rss_peak={self_end['rss_peak_mb']:.1f}MB, "
-        f"elapsed={elapsed_ms/1000:.1f}s, remote={github_repo}@{last_sha[:10] if last_sha else 'unchanged'}{budget_note} ==="
+        f"elapsed={elapsed_ms/1000:.1f}s, remote={remote_tag}@{last_sha[:10] if last_sha else 'unchanged'}{budget_note} ==="
     )
     return 0

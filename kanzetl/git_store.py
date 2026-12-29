@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 
+from .config import format_remote_display, normalize_remote_input, validate_branch_name
 from .process_safety import (
     BoundedResult,
     atomic_write_text,
@@ -171,11 +172,14 @@ def git_run(
     timeout: float = 120.0,
     low_priority: bool = False,
     deadline: Optional[float] = None,
+    allow_https: bool = False,
 ) -> BoundedResult:
     """Execute trusted git in its own PGID with hardened config, clean env, memory caps, and killpg cleanup."""
     eff_timeout = _clamp_timeout(timeout, deadline)
     repo_abs = os.path.abspath(os.path.expanduser(repo_dir))
     cfg_flags = list(GIT_SAFE_CONFIG)
+    if allow_https:
+        cfg_flags.extend(["-c", "protocol.https.allow=always"])
     if low_priority:
         cfg_flags.extend(["-c", "core.compression=1"])
     cmd = [_git_bin(), "-C", repo_abs, *cfg_flags, *args]
@@ -189,19 +193,45 @@ def git_run(
     )
 
 
-def _verify_origin_url(repo_dir: str, github_repo: str, deadline: Optional[float] = None) -> None:
-    """Verify origin remote matches expected GitHub SSH URL (permits local bare repo paths in tests; blocks hijacks/ext::)."""
+def _resolve_clone_url(remote_or_gh: Optional[str]) -> str:
+    raw = (remote_or_gh or "").strip()
+    if not raw:
+        return ""
+    url, _ = normalize_remote_input(raw)
+    if url.startswith("~"):
+        return os.path.abspath(os.path.expanduser(url))
+    return url
+
+
+def _normalize_url_for_compare(url: str) -> str:
+    u = url.strip().rstrip("/")
+    if u.startswith("file://"):
+        u = u[len("file://") :]
+    if os.path.isabs(u):
+        return os.path.realpath(u)
+    if u.endswith(".git"):
+        u = u[:-4]
+    return u
+
+
+def _verify_origin_url(repo_dir: str, expected_remote: str, deadline: Optional[float] = None) -> None:
+    """Verify origin remote matches expected Git URL (permits local bare dirs in offline tests; blocks host hijacks/ext::)."""
     r = git_run(repo_dir, ["remote", "get-url", "origin"], timeout=15, deadline=deadline)
     if r.returncode != 0:
         return
     url = r.stdout.strip()
     if not url:
         return
-    expected = f"git@github.com:{github_repo}.git"
-    # Allow existing local bare repo directory paths for offline integration tests
-    if os.path.isabs(url) and os.path.isdir(url):
+    low = url.lower()
+    if low.startswith(("ext::", "fd::", "http://", "git://", "ftp://", "ftps://")):
+        raise RuntimeError(f"Refusing insecure/unsupported origin remote URL: {url!r}")
+    expected = _resolve_clone_url(expected_remote)
+    if not expected:
         return
-    if url != expected:
+    # Allow existing local bare repo directory paths for offline integration tests
+    if os.path.isabs(url) and os.path.isdir(url) and not (os.path.isabs(expected) or expected.startswith("file://")):
+        return
+    if _normalize_url_for_compare(url) != _normalize_url_for_compare(expected):
         raise RuntimeError(f"Refusing unexpected origin remote URL {url!r} (expected {expected!r})")
 
 
@@ -333,27 +363,28 @@ def recover_interrupted_tx(state_dir: str, repo_dir: str) -> bool:
     return True
 
 
-def has_unpushed_commits(repo_dir: str) -> int:
+def has_unpushed_commits(repo_dir: str, branch: str = "main") -> int:
+    br = validate_branch_name(branch)
     repo_dir = os.path.abspath(os.path.expanduser(repo_dir))
     if not os.path.isdir(os.path.join(repo_dir, ".git")):
         return 0
     has_head = git_run(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=15)
     if has_head.returncode != 0:
         return 0
-    has_ref = git_run(repo_dir, ["rev-parse", "--verify", "refs/remotes/origin/main"], timeout=15)
+    has_ref = git_run(repo_dir, ["rev-parse", "--verify", f"refs/remotes/origin/{br}"], timeout=15)
     if has_ref.returncode != 0:
-        # Brand-new repo where initial commit succeeded locally before remote main existed
+        # Brand-new repo where initial commit succeeded locally before remote branch existed
         res0 = git_run(repo_dir, ["rev-list", "--count", "HEAD"], timeout=15)
         if res0.returncode == 0 and res0.stdout.strip().isdigit():
             return int(res0.stdout.strip())
         return 0
-    res = git_run(repo_dir, ["rev-list", "--count", "origin/main..HEAD"], timeout=15)
+    res = git_run(repo_dir, ["rev-list", "--count", f"origin/{br}..HEAD"], timeout=15)
     if res.returncode == 0 and res.stdout.strip().isdigit():
         return int(res.stdout.strip())
     return 0
 
 
-def inspect_repo_health(repo_dir: str) -> Dict[str, Any]:
+def inspect_repo_health(repo_dir: str, branch: str = "main") -> Dict[str, Any]:
     rd = os.path.abspath(os.path.expanduser(repo_dir))
     if not os.path.isdir(os.path.join(rd, ".git")):
         return {"exists": False}
@@ -372,7 +403,7 @@ def inspect_repo_health(repo_dir: str) -> Dict[str, Any]:
         "clean": len(dirty_lines) == 0 and st.returncode == 0,
         "dirty_count": len(dirty_lines),
         "index_lock": os.path.exists(os.path.join(rd, ".git", "index.lock")),
-        "unpushed_commits": has_unpushed_commits(rd),
+        "unpushed_commits": has_unpushed_commits(rd, branch=branch),
         "orphan_tmps": tmp_cnt,
     }
 
@@ -409,31 +440,43 @@ def _ensure_gitignore_entries(repo_dir: str) -> None:
 
 def ensure_repo_ready(
     repo_dir: str,
-    github_repo: str,
+    github_repo: str = "",
     pull: bool = True,
     low_priority: bool = False,
     require_clean: bool = False,
     deadline: Optional[float] = None,
+    remote_url: Optional[str] = None,
+    branch: str = "main",
 ) -> None:
     # Normalize to absolute path (eliminates leading-dash git clone option injection!)
     repo_dir = os.path.abspath(os.path.expanduser(repo_dir))
+    br = validate_branch_name(branch)
+    clone_url = _resolve_clone_url(remote_url or github_repo)
+    allow_https = clone_url.startswith("https://")
     parent = os.path.dirname(repo_dir)
     os.makedirs(parent, exist_ok=True)
 
     if not os.path.isdir(os.path.join(repo_dir, ".git")):
+        if not clone_url:
+            raise RuntimeError(
+                "No Git archive remote configured yet. Run: kanzetl init --repo <git-url-or-owner/repo>"
+            )
         clone_tmp = f"{repo_dir}.clone.{os.getpid()}.{secrets.token_hex(4)}.tmp"
         try:
             eff_to = _clamp_timeout(120.0, deadline)
+            clone_cfg = list(GIT_SAFE_CONFIG)
+            if allow_https:
+                clone_cfg.extend(["-c", "protocol.https.allow=always"])
             cmd = [
                 _git_bin(),
-                *GIT_SAFE_CONFIG,
+                *clone_cfg,
                 "-c",
                 "core.compression=1",
                 "-c",
-                "init.defaultBranch=main",
+                f"init.defaultBranch={br}",
                 "clone",
                 "--",
-                f"git@github.com:{github_repo}.git",
+                clone_url,
                 clone_tmp,
             ]
             res = run_bounded_subprocess(cmd, timeout=eff_to, env=non_interactive_git_env(), label="git:clone")
@@ -451,12 +494,16 @@ def ensure_repo_ready(
     _sweep_stale_stage_dirs(repo_dir)
     sweep_stale_tmp_files(repo_dir, max_age_sec=0.0)
 
-    if github_repo:
-        _verify_origin_url(repo_dir, github_repo, deadline=deadline)
+    if clone_url:
+        _verify_origin_url(repo_dir, clone_url, deadline=deadline)
+    else:
+        r_orig = git_run(repo_dir, ["remote", "get-url", "origin"], timeout=15, deadline=deadline)
+        if r_orig.returncode == 0 and r_orig.stdout.strip().startswith("https://"):
+            allow_https = True
 
-    # Normalize unborn HEAD on freshly created empty repos to refs/heads/main so first push to `main` succeeds
+    # Normalize unborn HEAD on freshly created empty repos to refs/heads/<branch> so first push succeeds
     if git_run(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=15, deadline=deadline).returncode != 0:
-        git_run(repo_dir, ["symbolic-ref", "HEAD", "refs/heads/main"], timeout=15, deadline=deadline)
+        git_run(repo_dir, ["symbolic-ref", "HEAD", f"refs/heads/{br}"], timeout=15, deadline=deadline)
 
     st = git_run(repo_dir, ["status", "--porcelain"], timeout=30, deadline=deadline)
     if st.returncode != 0:
@@ -469,15 +516,30 @@ def ensure_repo_ready(
         return
 
     if pull:
-        f_res = git_run(repo_dir, ["fetch", "origin"], timeout=60, low_priority=low_priority, deadline=deadline)
+        f_res = git_run(
+            repo_dir, ["fetch", "origin"], timeout=60, low_priority=low_priority, deadline=deadline, allow_https=allow_https
+        )
         if f_res.returncode != 0:
             raise RuntimeError(f"git fetch origin failed: {f_res.stderr.strip() or ('timed out' if f_res.timed_out else '')}")
-        has_remote_main = git_run(repo_dir, ["rev-parse", "--verify", "refs/remotes/origin/main"], timeout=15, deadline=deadline)
-        if has_remote_main.returncode == 0:
-            p_res = git_run(repo_dir, ["pull", "--ff-only", "origin", "main"], timeout=60, low_priority=low_priority, deadline=deadline)
+        has_remote_br = git_run(repo_dir, ["rev-parse", "--verify", f"refs/remotes/origin/{br}"], timeout=15, deadline=deadline)
+        if has_remote_br.returncode == 0:
+            if git_run(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=15, deadline=deadline).returncode == 0:
+                cur_br = git_run(repo_dir, ["symbolic-ref", "--short", "HEAD"], timeout=15, deadline=deadline).stdout.strip()
+                if cur_br and cur_br != br:
+                    ch_res = git_run(repo_dir, ["checkout", "-B", br, f"origin/{br}"], timeout=30, deadline=deadline)
+                    if ch_res.returncode != 0:
+                        raise RuntimeError(f"git checkout branch {br!r} failed: {ch_res.stderr.strip()}")
+            p_res = git_run(
+                repo_dir,
+                ["pull", "--ff-only", "origin", br],
+                timeout=60,
+                low_priority=low_priority,
+                deadline=deadline,
+                allow_https=allow_https,
+            )
             if p_res.returncode != 0:
                 raise RuntimeError(
-                    f"git pull --ff-only origin main failed (branches diverged?): {p_res.stderr.strip()}"
+                    f"git pull --ff-only origin {br} failed (branches diverged?): {p_res.stderr.strip()}"
                 )
 
 
@@ -488,18 +550,27 @@ def commit_and_push_verified(
     deadline: Optional[float] = None,
     github_repo: Optional[str] = None,
     vault_path: Optional[str] = None,
+    remote_url: Optional[str] = None,
+    branch: str = "main",
 ) -> str:
     """Stage ONLY allowlisted kanzetl paths, commit --no-verify, push, and verify remote SHA == HEAD."""
     repo_dir = os.path.abspath(os.path.expanduser(repo_dir))
+    br = validate_branch_name(branch)
+    expected_url = _resolve_clone_url(remote_url or github_repo)
+    allow_https = expected_url.startswith("https://")
     if vault_path:
         rv = os.path.realpath(os.path.abspath(os.path.expanduser(vault_path)))
         rr = os.path.realpath(repo_dir)
         if rv == rr or rv.startswith(rr + os.sep):
             raise RuntimeError(f"Refusing push: secrets vault {vault_path} resides inside archive repo {repo_dir}")
-    if github_repo:
-        _verify_origin_url(repo_dir, github_repo, deadline=deadline)
+    if expected_url:
+        _verify_origin_url(repo_dir, expected_url, deadline=deadline)
+    else:
+        r_orig = git_run(repo_dir, ["remote", "get-url", "origin"], timeout=15, deadline=deadline)
+        if r_orig.returncode == 0 and r_orig.stdout.strip().startswith("https://"):
+            allow_https = True
     if git_run(repo_dir, ["rev-parse", "--verify", "HEAD"], timeout=15, deadline=deadline).returncode != 0:
-        git_run(repo_dir, ["symbolic-ref", "HEAD", "refs/heads/main"], timeout=15, deadline=deadline)
+        git_run(repo_dir, ["symbolic-ref", "HEAD", f"refs/heads/{br}"], timeout=15, deadline=deadline)
     # Write/refresh .gitignore strictly inside mutating commit transactions (never during read-only prep/query!)
     _ensure_gitignore_entries(repo_dir)
 
@@ -535,7 +606,14 @@ def commit_and_push_verified(
         if r_cm.returncode != 0:
             raise RuntimeError(f"git commit failed: {r_cm.stderr.strip()}\n{r_cm.stdout.strip()}")
 
-    r_push = git_run(repo_dir, ["push", "-u", "origin", "main"], timeout=300, low_priority=low_priority, deadline=deadline)
+    r_push = git_run(
+        repo_dir,
+        ["push", "-u", "origin", br],
+        timeout=300,
+        low_priority=low_priority,
+        deadline=deadline,
+        allow_https=allow_https,
+    )
     if r_push.returncode != 0:
         raise RuntimeError(f"git push failed (NO sessions deleted): {r_push.stderr.strip() or ('timed out' if r_push.timed_out else '')}")
 
@@ -544,13 +622,19 @@ def commit_and_push_verified(
         raise RuntimeError(f"git rev-parse HEAD failed: {r_head.stderr.strip()}")
     head_sha = r_head.stdout.strip()
 
-    r_rem = git_run(repo_dir, ["ls-remote", "origin", "refs/heads/main"], timeout=30, deadline=deadline)
+    r_rem = git_run(
+        repo_dir,
+        ["ls-remote", "origin", f"refs/heads/{br}"],
+        timeout=30,
+        deadline=deadline,
+        allow_https=allow_https,
+    )
     if r_rem.returncode != 0:
         raise RuntimeError(f"git ls-remote failed: {r_rem.stderr.strip()}")
     remote_out = r_rem.stdout.strip()
     remote_sha = remote_out.split()[0] if remote_out else ""
     if not head_sha or head_sha != remote_sha:
-        raise RuntimeError(f"Remote verification mismatch: HEAD={head_sha} vs origin/main={remote_sha}")
+        raise RuntimeError(f"Remote verification mismatch: HEAD={head_sha} vs origin/{br}={remote_sha}")
     return head_sha
 
 
@@ -819,9 +903,11 @@ def rebuild_index_files(
     repo_dir: str,
     sessions: Dict[str, Dict[str, Any]],
     stats: Dict[str, Any],
-    github_repo: str,
+    github_repo: str = "",
     state_dir: Optional[str] = None,
     secret_backend: str = "none",
+    remote_url: str = "",
+    branch: str = "main",
 ) -> None:
     """Stream index.json, INDEX.md, and STE100 README.md atomically with 0600 permissions and escaped Markdown."""
     repo_dir = os.path.abspath(os.path.expanduser(repo_dir))
@@ -901,7 +987,7 @@ def rebuild_index_files(
         "",
         '<img src="https://img.shields.io/badge/Python-3%20Stdlib-3776AB?style=for-the-badge&amp;logo=python&amp;logoColor=white" alt="Python 3 Stdlib" width="176" height="28" /> '
         '<img src="https://img.shields.io/badge/Git-Cold%20Storage-F05032?style=for-the-badge&amp;logo=git&amp;logoColor=white" alt="Git Cold Storage" width="188" height="28" /> '
-        '<img src="https://img.shields.io/badge/GitHub-Private%20Repo-181717?style=for-the-badge&amp;logo=github&amp;logoColor=white" alt="GitHub Private Repo" width="210" height="28" /> '
+        '<img src="https://img.shields.io/badge/Git%20Host-Any%20Private%20Repo-181717?style=for-the-badge&amp;logo=git&amp;logoColor=white" alt="Any Private Git Repo" width="246" height="28" /> '
         '<img src="https://img.shields.io/badge/Markdown-Indexed-000000?style=for-the-badge&amp;logo=markdown&amp;logoColor=white" alt="Markdown Indexed" width="197" height="28" /> '
         '<img src="https://img.shields.io/badge/JSON-Catalog-000000?style=for-the-badge&amp;logo=json&amp;logoColor=white" alt="JSON Catalog" width="157" height="28" /> '
         '<img src="https://img.shields.io/badge/POSIX-flock-000000?style=for-the-badge&amp;logo=apple&amp;logoColor=white" alt="POSIX flock" width="145" height="28" />',
@@ -917,7 +1003,7 @@ def rebuild_index_files(
         "",
         "## Purpose",
         "",
-        "Kanzetl archives old sessions from AI coding tools into this private GitHub repository.",
+        "Kanzetl archives old sessions from AI coding tools into this private Git repository.",
         "It supports Antigravity (`agy`), Claude Code (`claude`), and OpenAI Codex (`codex`).",
         "It reduces local disk usage and keeps important context available for future searches.",
         "Kanzetl works with any active memory system, such as Sulcus, mem0, Supermemory, or Honcho.",
@@ -933,8 +1019,8 @@ def rebuild_index_files(
         *sec_lines,
         "",
         "### 3. Verify Remote Storage Before Deletion",
-        "- Kanzetl pulls updates with `git pull --ff-only`, commits new records, and pushes to `origin/main`.",
-        "- It checks that local `HEAD` matches `origin/main` through `git ls-remote`.",
+        f"- Kanzetl pulls updates with `git pull --ff-only`, commits new records, and pushes to `origin/{_md_inline(branch, 64)}`.",
+        f"- It checks that local `HEAD` matches `origin/{_md_inline(branch, 64)}` through `git ls-remote`.",
         "- Kanzetl deletes local session files only after that check passes.",
         "- It skips active sessions, sessions modified in the last 24 hours, pinned sessions, starred sessions, and protected title patterns.",
         "",
@@ -1102,12 +1188,15 @@ def write_pointer_file(
     sessions: Dict[str, Dict[str, Any]],
     stats: Dict[str, Any],
     secret_backend: str = "none",
+    remote_url: str = "",
+    branch: str = "main",
 ) -> None:
     pointer_path = os.path.expanduser(pointer_path)
     humans = sum(1 for r in sessions.values() if r.get("category") == "human")
     sub_digests = sum(1 for r in sessions.values() if r.get("category") == "subagent_resources")
     tot_orig = int(stats.get("totalReclaimedBytes", 0))
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    disp_remote = format_remote_display(remote_url, github_repo) or "(unconfigured)"
     if secret_backend == "local_file":
         sec_line = f"- **Optional Local Secret Vault (`chmod 600`, never pushed)**: `{_md_inline(os.path.expanduser(vault_path), 260)}`"
     elif secret_backend == "none":
@@ -1116,9 +1205,9 @@ def write_pointer_file(
         sec_line = f"- **Secret Handling**: Pluggable backend `{_md_inline(secret_backend, 64)}` (redacted in Git)"
     content = f"""# kanzetl Cold-Storage Pointer
 
-Archived high-signal AI coding history (human dialogues, Markdown artifacts, and important subagent deliverables) is stored in private GitHub cold storage and indexed locally by **`kanzetl`**.
+Archived high-signal AI coding history (human dialogues, Markdown artifacts, and important subagent deliverables) is stored in private Git cold storage and indexed locally by **`kanzetl`**.
 
-- **Private GitHub Repo**: https://github.com/{_md_inline(github_repo, 140)}
+- **Private Git Remote**: {_md_inline(disp_remote, 200)} (branch: `{_md_inline(branch, 64)}`)
 - **Local Clone**: `{_md_inline(os.path.expanduser(repo_dir), 260)}`
 - **Index**: `{_md_inline(os.path.join(os.path.expanduser(repo_dir), 'INDEX.md'), 260)}` & `index.json`
 {sec_line}

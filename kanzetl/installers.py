@@ -9,7 +9,7 @@ import shlex
 import shutil
 from typing import Any, Dict, List, Optional
 
-from .config import DEFAULT_CONFIG_PATH
+from .config import DEFAULT_CONFIG_PATH, resolve_archive_remote
 from .secret_backends import normalize_backend_name
 from .process_safety import atomic_write_text
 
@@ -63,8 +63,14 @@ def _build_hook_command(bin_path: str, harness: str, cfg_path: Optional[str] = N
 
 def render_memory_agnostic_rule(cfg: Dict[str, Any], bin_path: str, cfg_path: Optional[str] = None) -> str:
     arch = cfg["archive"]
-    github_repo = _sanitize_rule_field(arch["github_repo"], 140)
-    repo_url_str = f"`https://github.com/{github_repo}`" if github_repo else "`(unconfigured — run: kanzetl init --repo <owner>/<private-repo>)`"
+    remote_url, display_url, branch = resolve_archive_remote(cfg)
+    disp_clean = _sanitize_rule_field(display_url or remote_url, 200)
+    br_clean = _sanitize_rule_field(branch, 64)
+    repo_url_str = (
+        f"`{disp_clean}` (branch: `{br_clean}`)"
+        if disp_clean
+        else "`(unconfigured — run: kanzetl init --repo <git-url-or-owner/repo>)`"
+    )
     local_repo = _sanitize_rule_field(os.path.expanduser(arch["local_repo"]), 260)
     quoted_bin = _sanitize_rule_field(shlex.quote(bin_path), 260)
     display_cfg = _sanitize_rule_field(
@@ -93,9 +99,9 @@ def render_memory_agnostic_rule(cfg: Dict[str, Any], bin_path: str, cfg_path: Op
 
     return f"""# kanzetl Cold-Storage Context Index
 
-Idle coding sessions (retention and schedules live in `{display_cfg}`; live status is injected via `<kanzetl-status>`) are automatically archived to private GitHub cold storage and removed locally by **`kanzetl`** when your harness is idle.
+Idle coding sessions (retention and schedules live in `{display_cfg}`; live status is injected via `<kanzetl-status>`) are automatically archived to private Git cold storage and removed locally by **`kanzetl`** when your harness is idle.
 
-- **Private GitHub Repo**: {repo_url_str}
+- **Private Git Remote**: {repo_url_str}
 - **Local Clone & Index**: `{local_repo}/INDEX.md` and `{local_repo}/index.json`
 {secrets_bullet}
 - **Config**: `{display_cfg}` (`{quoted_bin} config show` / `{quoted_bin} config set ...`)
@@ -177,8 +183,8 @@ def install_agy(
         json.dumps(
             {
                 "name": "kanzetl",
-                "version": "1.4.1",
-                "description": "Harness-agnostic, memory-agnostic cold-storage archiver and indexed context retriever backed by private GitHub with optional pluggable secret backends.",
+                "version": "1.5.0",
+                "description": "Harness-agnostic, memory-agnostic cold-storage archiver and indexed context retriever backed by any private Git remote with optional pluggable secret backends.",
                 "author": "digitalforgeca",
             },
             indent=2,
@@ -206,10 +212,11 @@ def install_agy(
     skill_md = f"""---
 name: kanzetl
 description: >-
-  Manage and query kanzetl cold storage (private GitHub archive with redact-only
-  default and optional pluggable secret backends) across Antigravity, Claude Code,
-  and Codex. Use to search archived sessions/artifacts, inspect sync/disk pressure
-  status, adjust retention or protections, or run manual cold-storage syncs.
+  Manage and query kanzetl cold storage (private Git archive on any host with
+  redact-only default and optional pluggable secret backends) across Antigravity,
+  Claude Code, and Codex. Use to search archived sessions/artifacts, inspect
+  sync/disk pressure status, adjust retention or protections, or run manual
+  cold-storage syncs.
 ---
 
 # `kanzetl` Cold-Storage Skill
