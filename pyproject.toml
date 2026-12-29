@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kanzetl"
+version = "1.3.0"
+description = "Zero-dependency Git cold-storage archiver and local secret vault for AI coding harnesses (Antigravity, Claude Code, Codex)"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [
+  {name = "Digital Forge"}
+]
+keywords = ["ai", "agents", "cold-storage", "git", "archiver", "antigravity", "claude-code", "codex", "secrets"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: System :: Archiving",
+  "Topic :: Utilities",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/digitalforgeca/kanzetl"
+Repository = "https://github.com/digitalforgeca/kanzetl"
+Issues = "https://github.com/digitalforgeca/kanzetl/issues"
+
+[project.scripts]
+kanzetl = "kanzetl.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["kanzetl*"]

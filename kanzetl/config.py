@@ -1,0 +1,340 @@
+"""Configuration loader, schema defaults, security invariants, safety floors, and locked atomic mutations."""
+
+from __future__ import annotations
+
+import copy
+import fcntl
+import json
+import os
+import re
+from typing import Any, Dict, List, Tuple
+
+from .process_safety import atomic_write_text, bounded_flock, ensure_private_dir
+
+DEFAULT_CONFIG_DIR = os.path.expanduser("~/.config/kanzetl")
+DEFAULT_CONFIG_PATH = os.path.join(DEFAULT_CONFIG_DIR, "config.json")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+
+# Trust-root config keys cannot be silently pivoted via `kanzetl config set` without --allow-trust-root
+TRUST_ROOT_KEYS = frozenset(
+    {
+        "archive.github_repo",
+        "archive.local_repo",
+        "archive.pointer_file",
+        "vault_path",
+        "state_dir",
+        "harnesses.agy.base_dir",
+        "harnesses.claude.base_dir",
+        "harnesses.codex.base_dir",
+    }
+)
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "enabled": True,
+    "archive": {
+        "github_repo": "",
+        "local_repo": "~/.local/share/kanzetl/archive-repo",
+        "pointer_file": "~/.config/kanzetl/ARCHIVE_POINTER.md",
+        "push_batch_max_mb": 25,
+    },
+    "state_dir": "~/.config/kanzetl/state",
+    "vault_path": "~/.config/kanzetl/vault/secrets_vault.json",
+    "schedule": {
+        "run_interval_hours": 24,
+        "failure_backoff_minutes": 60,
+        "min_idle_hours": 24,
+        "background_max_seconds": 90,
+        "background_max_sessions": 40,
+        "background_yield_ms": 50,
+    },
+    "disk_pressure": {
+        "enabled": True,
+        "low_disk_free_gb": 15.0,
+        "low_disk_free_pct": 10.0,
+        "min_free_mb_for_git": 1024,
+        "min_free_mb_for_vault": 64,
+        "min_free_inodes": 5000,
+        "backoff_minutes": 60,
+        "low_space_retention_days": {
+            "human": 3,
+            "subagent": 2,
+            "automated": 1,
+        },
+    },
+    "resources": {
+        "soft_rss_mb": 256,
+        "hard_rss_mb": 384,
+        "max_load_ratio": 1.25,
+        "min_memory_avail_pct": 20,
+        "defer_on_memory_warn": True,
+        "defer_on_thermal_heavy": True,
+    },
+    "retention_days": {
+        "human": 7,
+        "subagent": 7,
+        "automated": 3,
+    },
+    "subagent": {
+        "mode": "resources_only",
+        "min_final_chars": 600,
+        "ignore_prefixes": [
+            "Read reference image(s)",
+            "Could not generate",
+            "Reported quota error",
+        ],
+    },
+    "harnesses": {
+        "agy": {
+            "enabled": True,
+            "base_dir": "~/.gemini/antigravity-cli",
+            "clean_orphans": True,
+            "clean_legacy_pb_duplicates": True,
+            "delete_workers": 1,
+        },
+        "claude": {
+            "enabled": False,
+            "base_dir": "~/.claude",
+        },
+        "codex": {
+            "enabled": False,
+            "base_dir": "~/.codex",
+        },
+    },
+    "protection": {
+        "protect_pinned_and_starred": True,
+        "protected_ids": [],
+        "protected_title_patterns": [],
+    },
+    "automated_prefixes": [
+        "Call read_file",
+        "Work ONLY inside",
+        "You are an adversarial",
+    ],
+    "project_roots": [
+        "~/dev",
+    ],
+}
+
+# Safety floors prevent accidental misconfiguration from wiping active sessions or thrashing CPU/disk.
+NUMERIC_FLOORS: Dict[str, float] = {
+    "archive.push_batch_max_mb": 1,
+    "schedule.run_interval_hours": 1,
+    "schedule.failure_backoff_minutes": 5,
+    "schedule.min_idle_hours": 1,
+    "schedule.background_max_seconds": 10,
+    "schedule.background_max_sessions": 1,
+    "schedule.background_yield_ms": 0,
+    "disk_pressure.low_disk_free_gb": 1.0,
+    "disk_pressure.low_disk_free_pct": 1.0,
+    "disk_pressure.min_free_mb_for_git": 256,
+    "disk_pressure.min_free_mb_for_vault": 16,
+    "disk_pressure.min_free_inodes": 500,
+    "disk_pressure.backoff_minutes": 10,
+    "disk_pressure.low_space_retention_days.human": 1,
+    "disk_pressure.low_space_retention_days.subagent": 1,
+    "disk_pressure.low_space_retention_days.automated": 1,
+    "resources.soft_rss_mb": 64,
+    "resources.hard_rss_mb": 96,
+    "resources.max_load_ratio": 0.25,
+    "resources.min_memory_avail_pct": 5,
+    "retention_days.human": 1,
+    "retention_days.subagent": 1,
+    "retention_days.automated": 1,
+    "subagent.min_final_chars": 50,
+}
+
+
+def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def _validate_safe_path_str(label: str, raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Config path {label} must be a non-empty string")
+    if any(ch in raw for ch in ("\x00", "\n", "\r")):
+        raise ValueError(f"Config path {label} contains forbidden control characters")
+    if raw.lstrip().startswith("-"):
+        raise ValueError(f"Config path {label} must not start with '-'")
+    return os.path.realpath(os.path.abspath(os.path.expanduser(raw)))
+
+
+def _is_within_or_equal(child: str, parent: str) -> bool:
+    c = os.path.realpath(child)
+    p = os.path.realpath(parent)
+    return c == p or c.startswith(p + os.sep)
+
+
+def validate_config_security(cfg: Dict[str, Any], require_remote: bool = False) -> None:
+    """Enforce path containment, GitHub repo format, and strict vault/repo isolation."""
+    arch = cfg.get("archive") or {}
+    gh = str(arch.get("github_repo") or "").strip()
+    if gh:
+        if not _GITHUB_REPO_RE.match(gh) or ".." in gh:
+            raise ValueError(f"Invalid archive.github_repo format: {gh!r}")
+    elif require_remote:
+        raise ValueError(
+            "archive.github_repo is not configured yet. "
+            "Run: kanzetl init --repo <owner>/<private-repo>"
+        )
+
+    repo_real = _validate_safe_path_str("archive.local_repo", arch.get("local_repo"))
+    pointer_real = _validate_safe_path_str("archive.pointer_file", arch.get("pointer_file"))
+    vault_real = _validate_safe_path_str("vault_path", cfg.get("vault_path"))
+    state_real = _validate_safe_path_str("state_dir", cfg.get("state_dir"))
+
+    home_real = os.path.realpath(os.path.expanduser("~"))
+    ssh_real = os.path.realpath(os.path.expanduser("~/.ssh"))
+    forbidden_roots = {"/", home_real, ssh_real}
+    if repo_real in forbidden_roots or _is_within_or_equal(repo_real, ssh_real):
+        raise ValueError(f"archive.local_repo cannot point to sensitive root directory: {repo_real}")
+    if _is_within_or_equal(pointer_real, ssh_real):
+        raise ValueError(f"archive.pointer_file cannot point inside ~/.ssh: {pointer_real}")
+
+    # Strict disjointness: vault_path and state_dir must NEVER reside inside archive.local_repo
+    if _is_within_or_equal(vault_real, repo_real):
+        raise ValueError("vault_path must NOT reside inside archive.local_repo")
+    if _is_within_or_equal(state_real, repo_real):
+        raise ValueError("state_dir must NOT reside inside archive.local_repo")
+    if _is_within_or_equal(repo_real, os.path.dirname(vault_real)):
+        raise ValueError("archive.local_repo cannot reside inside the vault directory")
+
+    # Validate harness base_dirs
+    for hname, hcfg in (cfg.get("harnesses") or {}).items():
+        if isinstance(hcfg, dict) and "base_dir" in hcfg:
+            hreal = _validate_safe_path_str(f"harnesses.{hname}.base_dir", hcfg["base_dir"])
+            if hreal in forbidden_roots or _is_within_or_equal(hreal, ssh_real):
+                raise ValueError(f"harnesses.{hname}.base_dir cannot point to sensitive root: {hreal}")
+
+
+def validate_config_floors(cfg: Dict[str, Any]) -> None:
+    for dotpath, floor in NUMERIC_FLOORS.items():
+        try:
+            val = get_by_dotpath(cfg, dotpath)
+        except KeyError:
+            continue
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val < floor:
+            raise ValueError(f"Config key {dotpath} must be >= {floor} (got {val})")
+    rcfg = cfg.get("resources") or {}
+    if float(rcfg.get("hard_rss_mb", 384)) < float(rcfg.get("soft_rss_mb", 256)):
+        raise ValueError("resources.hard_rss_mb must be >= resources.soft_rss_mb")
+    validate_config_security(cfg)
+
+
+def resolve_config_path(explicit: str | None = None) -> str:
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    env_p = os.environ.get("KANZETL_CONFIG", "").strip()
+    if env_p:
+        return os.path.abspath(os.path.expanduser(env_p))
+    return DEFAULT_CONFIG_PATH
+
+
+def load_config(path: str | None = None) -> Tuple[Dict[str, Any], str]:
+    cfg_path = resolve_config_path(path)
+    if os.path.isfile(cfg_path):
+        if os.path.islink(cfg_path):
+            raise ValueError(f"Refusing symlinked config file: {cfg_path}")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            user_cfg = json.load(f)
+        if not isinstance(user_cfg, dict):
+            raise ValueError(f"Config must be a JSON object: {cfg_path}")
+        merged = deep_merge(DEFAULT_CONFIG, user_cfg)
+        validate_config_floors(merged)
+        return merged, cfg_path
+    return copy.deepcopy(DEFAULT_CONFIG), cfg_path
+
+
+def save_config(cfg: Dict[str, Any], path: str | None = None) -> str:
+    validate_config_floors(cfg)
+    cfg_path = resolve_config_path(path)
+    parent = ensure_private_dir(os.path.dirname(os.path.abspath(cfg_path)), mode=0o700)
+    lock_path = os.path.join(parent, os.path.basename(cfg_path) + ".lock")
+    lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    locked = False
+    try:
+        os.fchmod(lfd, 0o600)
+        if not bounded_flock(lfd, timeout=10.0):
+            raise RuntimeError(f"Timed out waiting for config lock: {lock_path}")
+        locked = True
+        atomic_write_text(cfg_path, json.dumps(cfg, indent=2) + "\n", mode=0o600, fsync=True, fsync_dir=True)
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(lfd)
+    return cfg_path
+
+
+def parse_typed_value(raw: str, current_val: Any) -> Any:
+    """Coerce CLI string input to match the schema type of an existing config key."""
+    low = raw.strip().lower()
+    if isinstance(current_val, bool):
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+        raise ValueError(f"Expected boolean (true/false), got {raw!r}")
+    if isinstance(current_val, int):
+        return int(raw)
+    if isinstance(current_val, float):
+        return float(raw)
+    if isinstance(current_val, list):
+        if raw.strip().startswith("["):
+            parsed = json.loads(raw)
+            if not isinstance(parsed, list):
+                raise ValueError("Expected JSON array")
+            return parsed
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    return raw
+
+
+def get_by_dotpath(cfg: Dict[str, Any], dotpath: str) -> Any:
+    cur: Any = cfg
+    for part in dotpath.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            raise KeyError(f"Unknown config key: {dotpath}")
+        cur = cur[part]
+    return cur
+
+
+def set_by_dotpath(cfg: Dict[str, Any], dotpath: str, raw_value: str) -> Any:
+    parts = dotpath.split(".")
+    cur: Any = cfg
+    for part in parts[:-1]:
+        if not isinstance(cur, dict) or part not in cur:
+            raise KeyError(f"Unknown config key: {dotpath}")
+        cur = cur[part]
+    leaf = parts[-1]
+    if not isinstance(cur, dict) or leaf not in cur:
+        raise KeyError(f"Unknown config key: {dotpath}")
+    coerced = parse_typed_value(raw_value, cur[leaf])
+    floor = NUMERIC_FLOORS.get(dotpath)
+    if floor is not None and isinstance(coerced, (int, float)) and not isinstance(coerced, bool) and coerced < floor:
+        raise ValueError(f"Config key {dotpath} must be >= {floor} (got {coerced})")
+    prev = cur[leaf]
+    cur[leaf] = coerced
+    try:
+        validate_config_floors(cfg)
+        if dotpath == "archive.github_repo":
+            validate_config_security(cfg, require_remote=True)
+    except ValueError:
+        cur[leaf] = prev
+        raise
+    return coerced
+
+
+def add_unique(items: List[str], value: str) -> bool:
+    if value not in items:
+        items.append(value)
+        return True
+    return False
