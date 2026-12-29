@@ -949,7 +949,7 @@ class TestIndexQueryRunnerAndInstallers(unittest.TestCase):
             timeout=10,
             check=True,
         )
-        self.assertIn("kanzetl 1.5.0", r_ver.stdout)
+        self.assertIn("kanzetl 1.5.1", r_ver.stdout)
 
         with tempfile.TemporaryDirectory() as td:
             cpath = os.path.join(td, "config.json")

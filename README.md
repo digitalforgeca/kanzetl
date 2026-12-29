@@ -34,9 +34,9 @@ brew install digitalforgeca/tap/kanzetl
 ### pipx / uv
 
 ```bash
-pipx install git+https://github.com/digitalforgeca/kanzetl.git@v1.5.0
+pipx install git+https://github.com/digitalforgeca/kanzetl.git@v1.5.1
 # or
-uv tool install git+https://github.com/digitalforgeca/kanzetl.git@v1.5.0
+uv tool install git+https://github.com/digitalforgeca/kanzetl.git@v1.5.1
 ```
 
 ### From Source

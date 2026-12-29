@@ -183,7 +183,7 @@ def install_agy(
         json.dumps(
             {
                 "name": "kanzetl",
-                "version": "1.5.0",
+                "version": "1.5.1",
                 "description": "Harness-agnostic, memory-agnostic cold-storage archiver and indexed context retriever backed by any private Git remote with optional pluggable secret backends.",
                 "author": "digitalforgeca",
             },
